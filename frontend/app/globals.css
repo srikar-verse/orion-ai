@@ -1,0 +1,150 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --background: #0F0F0F;
+    --sidebar-bg: #171717;
+    --card-bg: #1C1C1C;
+    --card-border: #2A2A2A;
+    --foreground: #F5F5F5;
+    --text-secondary: #A3A3A3;
+    --text-muted: #737373;
+    --accent: #E5E5E5;
+    --accent-bg: rgba(255, 255, 255, 0.08);
+  }
+
+  .dark {
+    --background: #0F0F0F;
+    --sidebar-bg: #171717;
+    --card-bg: #1C1C1C;
+    --card-border: #2A2A2A;
+    --foreground: #F5F5F5;
+    --text-secondary: #A3A3A3;
+    --text-muted: #737373;
+    --accent: #E5E5E5;
+    --accent-bg: rgba(255, 255, 255, 0.08);
+  }
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html {
+  font-size: 15px;
+}
+
+body {
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  line-height: 1.6;
+  letter-spacing: -0.01em;
+}
+
+/* Standard paragraph spacing */
+p {
+  margin-bottom: 0.5em;
+  line-height: 1.6;
+}
+
+h1, h2, h3, h4, h5, h6 {
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+}
+
+/* Minimal Clean Panel Token */
+.clean-panel {
+  background-color: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 12px;
+}
+
+.subtle-border {
+  border-color: var(--card-border);
+}
+
+/* Custom Minimal Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2A2A2A;
+  border-radius: 6px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3A3A3A;
+}
+
+/* Markdown prose styling */
+.prose {
+  font-size: 0.95rem;
+  line-height: 1.75;
+  color: #E5E5E5;
+}
+
+.prose p {
+  margin-bottom: 1rem;
+}
+
+.prose h1, .prose h2, .prose h3, .prose h4 {
+  font-family: 'Inter', sans-serif;
+  font-weight: 600;
+  color: #F5F5F5;
+  margin-top: 1.5rem;
+  margin-bottom: 0.75rem;
+  line-height: 1.3;
+}
+
+.prose ul, .prose ol {
+  margin-bottom: 1rem;
+  padding-left: 1.5rem;
+}
+
+.prose li {
+  margin-bottom: 0.4rem;
+  line-height: 1.65;
+}
+
+.prose pre {
+  background: #141414 !important;
+  border: 1px solid #2A2A2A;
+  border-radius: 10px;
+  padding: 1rem;
+  margin: 1rem 0;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  overflow-x: auto;
+  font-size: 0.85rem;
+  line-height: 1.6;
+}
+
+.prose code {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  background: rgba(255, 255, 255, 0.07);
+  padding: 0.15rem 0.4rem;
+  border-radius: 5px;
+  font-size: 0.85em;
+  color: #E5E5E5;
+}
+
+/* Input elements base styling */
+input, textarea, select {
+  line-height: 1.5;
+}
+
+/* Button base styling */
+button {
+  line-height: 1.5;
+}

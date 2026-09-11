@@ -1,0 +1,51 @@
+version: '3.8'
+
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: orion_postgres_db
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: orionpassword123
+      POSTGRES_DB: oriondb
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: orion_backend_api
+    restart: always
+    environment:
+      - DATABASE_URL=postgresql://postgres:orionpassword123@db:5432/oriondb
+      - SECRET_KEY=super-secret-orion-ai-key-change-in-production
+      - STRIPE_API_KEY=sk_test_placeholder_orion_key
+      - STRIPE_WEBHOOK_SECRET=whsec_placeholder
+      # Add OpenAI API Key if you want real model routing:
+      # - OPENAI_API_KEY=your-openai-api-key
+    ports:
+      - "8000:8000"
+    depends_on:
+      - db
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        - NEXT_PUBLIC_API_URL=http://localhost:8000
+    container_name: orion_frontend_ui
+    restart: always
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
