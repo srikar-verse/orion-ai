@@ -12,33 +12,20 @@ interface ThemeContextType {
 const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const [theme, setTheme] = useState<Theme>("dark"); // Default to dark premium aesthetic
+  const [theme, setTheme] = useState<Theme>("dark");
 
   useEffect(() => {
-    // Check local storage or system preference
-    const savedTheme = localStorage.getItem("orion-theme") as Theme;
-    const systemTheme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    
-    const activeTheme = savedTheme || systemTheme;
+    const savedTheme = localStorage.getItem("orion-theme") as Theme | null;
+    const activeTheme: Theme = savedTheme === "light" || savedTheme === "dark" ? savedTheme : "dark";
     setTheme(activeTheme);
-    
-    if (activeTheme === "dark") {
-      document.documentElement.classList.add("dark");
-    } else {
-      document.documentElement.classList.remove("dark");
-    }
+    document.documentElement.classList.toggle("dark", activeTheme === "dark");
   }, []);
 
   const toggleTheme = () => {
-    const nextTheme = theme === "light" ? "dark" : "light";
+    const nextTheme: Theme = theme === "light" ? "dark" : "light";
     setTheme(nextTheme);
     localStorage.setItem("orion-theme", nextTheme);
-    
-    if (nextTheme === "dark") {
-      document.documentElement.classList.add("dark");
-    } else {
-      document.documentElement.classList.remove("dark");
-    }
+    document.documentElement.classList.toggle("dark", nextTheme === "dark");
   };
 
   return (

@@ -1,40 +1,42 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, Suspense } from "react";
+import { useSearchParams } from "next/navigation";
 import { api } from "../../../services/api";
-import { 
-  MessageSquare, 
-  Plus, 
-  Trash2, 
-  Edit3, 
-  Send, 
-  Bot, 
-  User as UserIcon, 
-  Paperclip, 
-  X, 
-  Copy, 
-  Check, 
+import {
+  MessageSquare,
+  Plus,
+  Trash2,
+  Edit3,
+  Send,
+  Paperclip,
+  X,
+  Copy,
+  Check,
   Search,
   RotateCcw,
   Square,
-  Clock,
   Loader2,
-  Sparkles,
-  ArrowUp
+  ShieldCheck,
+  PanelLeftOpen,
+  Database,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import ReactMarkdown from "react-markdown";
-import { motion, AnimatePresence } from "framer-motion";
 
 interface ChatSession {
   id: number;
   title: string;
+  project_id?: number | null;
+  updated_at?: string;
 }
 
 interface ChatMessage {
   id?: number;
   role: "user" | "assistant";
   content: string;
+  provider?: string | null;
+  verification_notes?: string | null;
   created_at?: string;
 }
 
@@ -43,35 +45,42 @@ interface UploadedDoc {
   filename: string;
 }
 
-export default function ChatPage() {
+function ChatWorkspaceInner() {
+  const searchParams = useSearchParams();
+  const initialSessionParam = searchParams.get("session");
+  const initialPromptParam = searchParams.get("prompt");
+
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<number | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  
+
   const [input, setInput] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [messagesLoading, setMessagesLoading] = useState(false);
-  
+
   const [streamingMessage, setStreamingMessage] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
-  
+  const [doubleVerify, setDoubleVerify] = useState(false);
+  const [useMemory, setUseMemory] = useState(true);
+  const [lastError, setLastError] = useState<string | null>(null);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+
   const [editingSessionId, setEditingSessionId] = useState<number | null>(null);
   const [editTitle, setEditTitle] = useState("");
-  
+
   const [documents, setDocuments] = useState<UploadedDoc[]>([]);
   const [attachedDocId, setAttachedDocId] = useState<number | null>(null);
   const [showDocSelector, setShowDocSelector] = useState(false);
 
-  const messagesEndRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
-  const abortControllerRef = useRef<boolean>(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const [copiedCodeMap, setCopiedCodeMap] = useState<Record<string, boolean>>({});
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const initialPromptHandledRef = useRef(false);
 
   useEffect(() => {
-    loadSessions();
-    loadDocuments();
+    loadInitialData();
   }, []);
 
   useEffect(() => {
@@ -83,557 +92,640 @@ export default function ChatPage() {
   }, [activeSessionId]);
 
   useEffect(() => {
-    scrollToBottom();
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, streamingMessage]);
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  };
-
-  const loadSessions = async () => {
+  const loadInitialData = async () => {
+    setSessionsLoading(true);
     try {
-      const data = await api.get("/api/chat/sessions");
-      setSessions(data);
-      if (data.length > 0 && !activeSessionId) {
-        setActiveSessionId(data[0].id);
+      const [sessList, docList] = await Promise.all([
+        api.get<ChatSession[]>("/api/chat/sessions"),
+        api.get<UploadedDoc[]>("/api/documents").catch(() => []),
+      ]);
+      setSessions(sessList);
+      setDocuments(docList);
+
+      const paramId = initialSessionParam ? Number(initialSessionParam) : null;
+      if (paramId && sessList.some((s) => s.id === paramId)) {
+        setActiveSessionId(paramId);
+      } else if (sessList.length > 0) {
+        setActiveSessionId(sessList[0].id);
       }
     } catch (err: any) {
-      toast.error("Failed to load conversation history");
+      toast.error(err.message || "Failed to load conversations");
     } finally {
       setSessionsLoading(false);
     }
   };
 
-  const loadDocuments = async () => {
-    try {
-      const data = await api.get("/api/documents");
-      setDocuments(data);
-    } catch (err) {}
-  };
+  useEffect(() => {
+    if (
+      !sessionsLoading &&
+      initialPromptParam &&
+      activeSessionId &&
+      !initialPromptHandledRef.current
+    ) {
+      initialPromptHandledRef.current = true;
+      sendMessage(initialPromptParam, activeSessionId, false);
+    }
+  }, [sessionsLoading, initialPromptParam, activeSessionId]);
 
   const loadMessages = async (sessionId: number) => {
     setMessagesLoading(true);
+    setLastError(null);
     try {
-      const data = await api.get(`/api/chat/sessions/${sessionId}/messages`);
+      const data = await api.get<ChatMessage[]>(`/api/chat/sessions/${sessionId}/messages`);
       setMessages(data);
     } catch (err: any) {
-      toast.error("Failed to load message history");
+      toast.error(err.message || "Failed to load messages");
     } finally {
       setMessagesLoading(false);
     }
   };
 
-  const handleCreateSession = async () => {
-    const defaultTitle = `Thread #${sessions.length + 1}`;
+  const handleCreateSession = async (): Promise<ChatSession | null> => {
     try {
-      const newSession = await api.post("/api/chat/sessions", { title: defaultTitle });
-      setSessions([newSession, ...sessions]);
+      const newSession = await api.post<ChatSession>("/api/chat/sessions", {
+        title: "New Conversation",
+      });
+      setSessions((prev) => [newSession, ...prev]);
       setActiveSessionId(newSession.id);
+      setMobileDrawerOpen(false);
+      return newSession;
     } catch (err: any) {
-      toast.error("Could not create thread");
+      toast.error(err.message || "Failed to create conversation");
+      return null;
     }
   };
 
   const handleDeleteSession = async (id: number, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!confirm("Are you sure you want to delete this conversation?")) return;
-    
+    if (!confirm("Delete this conversation permanently?")) return;
     try {
       await api.delete(`/api/chat/sessions/${id}`);
-      setSessions(sessions.filter((s) => s.id !== id));
+      const remaining = sessions.filter((s) => s.id !== id);
+      setSessions(remaining);
       if (activeSessionId === id) {
-        const remaining = sessions.filter((s) => s.id !== id);
         setActiveSessionId(remaining.length > 0 ? remaining[0].id : null);
       }
-      toast.success("Thread deleted");
-    } catch (err) {
-      toast.error("Failed to delete thread");
+      toast.success("Conversation deleted");
+    } catch (err: any) {
+      toast.error(err.message || "Delete failed");
     }
-  };
-
-  const handleClearCurrentSession = async () => {
-    if (!activeSessionId) return;
-    if (!confirm("Clear all messages in this conversation?")) return;
-    try {
-      await api.delete(`/api/chat/sessions/${activeSessionId}`);
-      const curr = sessions.find(s => s.id === activeSessionId);
-      const newS = await api.post("/api/chat/sessions", { title: curr?.title || "New Conversation" });
-      setSessions(sessions.map(s => s.id === activeSessionId ? newS : s));
-      setActiveSessionId(newS.id);
-      setMessages([]);
-      toast.success("Conversation cleared");
-    } catch (err) {
-      toast.error("Failed to clear messages");
-    }
-  };
-
-  const startEditing = (id: number, title: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setEditingSessionId(id);
-    setEditTitle(title);
   };
 
   const handleRenameSession = async (id: number) => {
-    if (!editTitle.trim()) return;
+    const trimmed = editTitle.trim();
+    setEditingSessionId(null);
+    if (!trimmed) return;
     try {
-      const updated = await api.put(`/api/chat/sessions/${id}`, { title: editTitle });
-      setSessions(sessions.map((s) => (s.id === id ? updated : s)));
-      setEditingSessionId(null);
-    } catch (err) {
-      toast.error("Failed to rename conversation");
-    }
-  };
-
-  const handleSendMessage = async (e?: React.FormEvent, customPrompt?: string) => {
-    if (e) e.preventDefault();
-    const promptText = (customPrompt || input).trim();
-    if (!promptText || isGenerating) return;
-
-    let targetSessionId = activeSessionId;
-
-    if (!targetSessionId) {
-      try {
-        const newSession = await api.post("/api/chat/sessions", { title: promptText.slice(0, 30) });
-        setSessions([newSession, ...sessions]);
-        targetSessionId = newSession.id;
-        setActiveSessionId(newSession.id);
-      } catch (err) {
-        toast.error("Please create a chat thread first");
-        return;
-      }
-    }
-
-    if (!customPrompt) setInput("");
-    
-    const tempUserMsg: ChatMessage = { 
-      role: "user", 
-      content: promptText, 
-      created_at: new Date().toISOString() 
-    };
-    setMessages((prev) => [...prev, tempUserMsg]);
-    setIsGenerating(true);
-    setStreamingMessage("");
-    abortControllerRef.current = false;
-
-    let endpoint = `/api/chat/sessions/${targetSessionId}/stream`;
-    if (attachedDocId) {
-      endpoint += `?doc_id=${attachedDocId}`;
-    }
-
-    try {
-      await api.streamSSE(
-        endpoint,
-        { content: promptText },
-        (chunk) => {
-          if (!abortControllerRef.current) {
-            setStreamingMessage((prev) => prev + chunk);
-          }
-        },
-        () => {
-          if (targetSessionId) loadMessages(targetSessionId);
-          setIsGenerating(false);
-          setStreamingMessage("");
-          setAttachedDocId(null);
-        },
-        (error) => {
-          toast.error(error.message || "Streaming interrupted");
-          setIsGenerating(false);
-          setStreamingMessage("");
-        }
-      );
+      const updated = await api.put<ChatSession>(`/api/chat/sessions/${id}`, { title: trimmed });
+      setSessions((prev) => prev.map((s) => (s.id === id ? updated : s)));
+      toast.success("Renamed");
     } catch (err: any) {
-      toast.error(err.message || "Failed to send message");
-      setIsGenerating(false);
+      toast.error(err.message || "Rename failed");
     }
   };
 
-  const handleStopGeneration = () => {
-    abortControllerRef.current = true;
+  const handleStop = () => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
     setIsGenerating(false);
   };
 
-  const handleRegenerate = () => {
-    const lastUserMessage = [...messages].reverse().find(m => m.role === "user");
-    if (lastUserMessage) {
-      handleSendMessage(undefined, lastUserMessage.content);
+  const sendMessage = async (textToSend: string, targetSessionId?: number, isRetry = false) => {
+    const clean = textToSend.trim();
+    if (!clean || isGenerating) return;
+
+    let sessionId = targetSessionId ?? activeSessionId;
+    if (!sessionId) {
+      const created = await handleCreateSession();
+      if (!created) return;
+      sessionId = created.id;
+    }
+
+    setLastError(null);
+    if (!isRetry) {
+      setMessages((prev) => [...prev, { role: "user", content: clean }]);
+      setInput("");
+    } else {
+      // Remove trailing assistant message on UI when retrying
+      setMessages((prev) => {
+        if (prev.length > 0 && prev[prev.length - 1].role === "assistant") {
+          return prev.slice(0, -1);
+        }
+        return prev;
+      });
+    }
+
+    setIsGenerating(true);
+    setStreamingMessage("");
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    const queryParams = new URLSearchParams();
+    if (attachedDocId) queryParams.set("doc_id", String(attachedDocId));
+    if (isRetry) queryParams.set("retry", "true");
+    const qs = queryParams.toString() ? `?${queryParams.toString()}` : "";
+
+    let accumulated = "";
+
+    await api.streamSSE(
+      `/api/chat/sessions/${sessionId}/stream${qs}`,
+      {
+        content: clean,
+        double_verify: doubleVerify,
+        use_memory: useMemory,
+      },
+      {
+        signal: controller.signal,
+        onChunk: (chunk) => {
+          accumulated += chunk;
+          setStreamingMessage(accumulated);
+        },
+        onDone: async () => {
+          setStreamingMessage("");
+          setIsGenerating(false);
+          abortRef.current = null;
+          // Refresh messages & sessions list so persisted DB state & auto-titles appear accurately
+          await Promise.all([
+            loadMessages(sessionId!),
+            api.get<ChatSession[]>("/api/chat/sessions").then(setSessions).catch(() => {}),
+          ]);
+        },
+        onError: (err) => {
+          setStreamingMessage("");
+          setIsGenerating(false);
+          abortRef.current = null;
+          setLastError(err.message);
+          toast.error(err.message);
+        },
+      }
+    );
+  };
+
+  const handleRetryLast = () => {
+    const lastUser = [...messages].reverse().find((m) => m.role === "user");
+    if (lastUser) {
+      sendMessage(lastUser.content, activeSessionId || undefined, true);
     }
   };
 
-  const copyCodeToClipboard = (code: string) => {
+  const handleCopyCode = (code: string, key: string) => {
     navigator.clipboard.writeText(code);
-    setCopiedCodeMap((prev) => ({ ...prev, [code]: true }));
-    toast.success("Copied to clipboard");
-    setTimeout(() => {
-      setCopiedCodeMap((prev) => ({ ...prev, [code]: false }));
-    }, 2000);
+    setCopiedKey(key);
+    toast.success("Copied");
+    setTimeout(() => setCopiedKey(null), 1500);
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      handleSendMessage(e);
+  const parseVerification = (raw?: string | null) => {
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
     }
   };
 
-  const filteredSessions = sessions.filter((s) => 
+  const filteredSessions = sessions.filter((s) =>
     s.title.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
-  return (
-    <div className="h-[calc(100vh-8rem)] flex gap-5 relative overflow-hidden text-left font-sans">
-      
-      {/* Left Sidebar Threads (ChatGPT style) */}
-      <aside className="w-64 shrink-0 bg-[#171717] border border-[#2A2A2A] rounded-xl flex flex-col overflow-hidden h-full hidden lg:flex">
-        
-        {/* Top Action */}
-        <div className="p-4 border-b border-[#2A2A2A] space-y-3">
-          <button 
-            onClick={handleCreateSession}
-            className="w-full flex items-center justify-between px-3.5 py-2.5 bg-[#262626] hover:bg-[#333333] text-[#F5F5F5] font-medium text-sm rounded-lg transition-colors border border-[#333333]"
-          >
-            <span className="flex items-center gap-2.5">
-              <Plus className="w-4.5 h-4.5 stroke-[1.75]" /> New chat
-            </span>
-          </button>
+  const attachedDoc = documents.find((d) => d.id === attachedDocId);
 
-          <div className="relative">
-            <Search className="w-4 h-4 absolute left-3 top-2.5 text-[#737373]" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full bg-[#0F0F0F] border border-[#2A2A2A] focus:border-[#404040] text-[#F5F5F5] rounded-lg py-2 pl-9 pr-3 text-sm outline-none transition-colors"
-              placeholder="Search chats..."
-            />
-          </div>
-        </div>
-
-        {/* Thread History */}
-        <div className="flex-1 overflow-y-auto p-2.5 space-y-1">
-          {sessionsLoading ? (
-            <div className="space-y-2 p-2">
-              {[1, 2, 3].map((i) => (
-                <div key={i} className="h-8 bg-[#212121] rounded-lg animate-pulse" />
-              ))}
-            </div>
-          ) : filteredSessions.length === 0 ? (
-            <div className="text-center py-6 text-[11px] text-[#737373]">
-              No chats found
-            </div>
-          ) : (
-            filteredSessions.map((session) => {
-              const isActive = activeSessionId === session.id;
-              const isEditing = editingSessionId === session.id;
-              
+  const renderMarkdownBody = (content: string, msgKey: string) => (
+    <div className="orion-markdown text-sm leading-relaxed">
+      <ReactMarkdown
+        components={{
+          code({ inline, className, children, ...props }: any) {
+            const match = /language-(\w+)/.exec(className || "");
+            const codeText = String(children).replace(/\n$/, "");
+            if (!inline) {
+              const copyId = `${msgKey}_${codeText.slice(0, 20)}`;
               return (
-                <div
-                  key={session.id}
-                  onClick={() => !isEditing && setActiveSessionId(session.id)}
-                  className={`group flex items-center justify-between px-3 py-2.5 rounded-lg cursor-pointer transition-colors ${
-                    isActive 
-                      ? "bg-[#262626] text-[#F5F5F5] font-medium" 
-                      : "text-[#A3A3A3] hover:bg-[#212121] hover:text-[#F5F5F5]"
-                  }`}
-                >
-                  <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <MessageSquare className="w-4 h-4 shrink-0 stroke-[1.75]" />
-                    {isEditing ? (
-                      <input
-                        type="text"
-                        value={editTitle}
-                        onChange={(e) => setEditTitle(e.target.value)}
-                        onBlur={() => handleRenameSession(session.id)}
-                        onKeyDown={(e) => e.key === "Enter" && handleRenameSession(session.id)}
-                        autoFocus
-                        className="bg-transparent border border-[#555555] outline-none text-xs text-white px-1 rounded flex-1"
-                        onClick={(e) => e.stopPropagation()}
-                      />
-                    ) : (
-                      <span className="text-sm truncate leading-none">{session.title}</span>
-                    )}
+                <div className="my-2.5 rounded-lg overflow-hidden border border-[var(--border-subtle)] bg-[#0b0e14]">
+                  <div className="flex items-center justify-between px-3 py-1.5 bg-[#161b22] border-b border-[var(--border-subtle)] text-[11px] font-mono text-[#8b949e]">
+                    <span>{match ? match[1] : "code"}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyCode(codeText, copyId)}
+                      className="flex items-center gap-1 hover:text-white"
+                    >
+                      {copiedKey === copyId ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedKey === copyId ? "Copied" : "Copy"}</span>
+                    </button>
                   </div>
-                  
-                  {!isEditing && (
-                    <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                      <button
-                        onClick={(e) => startEditing(session.id, session.title, e)}
-                        className="p-1 rounded hover:bg-[#333333] text-[#737373] hover:text-white"
-                      >
-                        <Edit3 className="w-3 h-3" />
-                      </button>
-                      <button
-                        onClick={(e) => handleDeleteSession(session.id, e)}
-                        className="p-1 rounded hover:bg-[#333333] text-[#737373] hover:text-rose-400"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
-                  )}
+                  <pre className="p-3 overflow-x-auto text-xs font-mono text-[#e6edf3]">
+                    <code {...props}>{codeText}</code>
+                  </pre>
                 </div>
               );
-            })
-          )}
+            }
+            return (
+              <code className="px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-xs font-mono text-blue-300" {...props}>
+                {children}
+              </code>
+            );
+          },
+        }}
+      >
+        {content}
+      </ReactMarkdown>
+    </div>
+  );
+
+  const SidebarContent = (
+    <div className="flex flex-col h-full bg-[var(--bg-surface)]">
+      <div className="p-3 border-b border-[var(--border-subtle)] space-y-2.5">
+        <button
+          onClick={handleCreateSession}
+          className="w-full py-2 px-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>New Conversation</span>
+        </button>
+
+        <div className="relative">
+          <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Filter threads..."
+            className="w-full pl-8 pr-2.5 py-1.5 rounded-lg text-xs orion-input"
+          />
         </div>
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-2 space-y-1">
+        {sessionsLoading ? (
+          <div className="p-4 text-center text-xs text-[var(--text-muted)]">Loading...</div>
+        ) : filteredSessions.length === 0 ? (
+          <div className="p-4 text-center text-xs text-[var(--text-muted)]">No conversations found</div>
+        ) : (
+          filteredSessions.map((s) => (
+            <div
+              key={s.id}
+              onClick={() => {
+                setActiveSessionId(s.id);
+                setMobileDrawerOpen(false);
+              }}
+              className={`group flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg cursor-pointer text-xs transition-colors ${
+                activeSessionId === s.id
+                  ? "bg-blue-600/15 text-[var(--text-primary)] border border-blue-500/25"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] border border-transparent"
+              }`}
+            >
+              {editingSessionId === s.id ? (
+                <input
+                  type="text"
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  onBlur={() => handleRenameSession(s.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") handleRenameSession(s.id);
+                    if (e.key === "Escape") setEditingSessionId(null);
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                  className="flex-1 bg-[var(--bg-canvas)] border border-blue-500 rounded px-1.5 py-0.5 text-xs text-[var(--text-primary)] focus:outline-none"
+                  autoFocus
+                />
+              ) : (
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <MessageSquare className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
+                  <span className="truncate">{s.title}</span>
+                </div>
+              )}
+
+              <div className="hidden group-hover:flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setEditingSessionId(s.id);
+                    setEditTitle(s.title);
+                  }}
+                  aria-label="Rename conversation"
+                  className="p-1 rounded hover:bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  <Edit3 className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => handleDeleteSession(s.id, e)}
+                  aria-label="Delete conversation"
+                  className="p-1 rounded hover:bg-rose-500/15 text-[var(--text-muted)] hover:text-rose-400"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="flex h-[calc(100vh-3.25rem)] overflow-hidden">
+      {/* Desktop Thread Sidebar */}
+      <aside className="hidden lg:block w-64 shrink-0 border-r border-[var(--border-subtle)]">
+        {SidebarContent}
       </aside>
 
-      {/* Main Centered Chat Container (ChatGPT visual layout) */}
-      <div className="flex-1 bg-[#171717] border border-[#2A2A2A] rounded-xl flex flex-col overflow-hidden h-full">
-        
-        {/* Header Bar */}
-        <div className="px-5 py-3 border-b border-[#2A2A2A] bg-[#171717] flex items-center justify-between">
-          <span className="text-sm font-semibold text-[#F5F5F5] font-sans">
-            {sessions.find(s => s.id === activeSessionId)?.title || "ORION AI"}
-          </span>
+      {/* Mobile Thread Drawer */}
+      {mobileDrawerOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div className="fixed inset-0 bg-black/60" onClick={() => setMobileDrawerOpen(false)} />
+          <div className="relative w-72 max-w-[85vw] h-full border-r border-[var(--border-subtle)] z-10">
+            {SidebarContent}
+          </div>
+        </div>
+      )}
 
-          <div className="flex items-center gap-2">
-            {messages.length > 0 && (
-              <button
-                onClick={handleRegenerate}
-                disabled={isGenerating}
-                className="flex items-center gap-2 text-sm text-[#A3A3A3] hover:text-white px-3 py-1.5 rounded-md hover:bg-[#262626] transition-colors disabled:opacity-40"
-              >
-                <RotateCcw className="w-3.5 h-3.5" /> Regenerate
-              </button>
-            )}
-            
-            {messages.length > 0 && (
-              <button
-                onClick={handleClearCurrentSession}
-                className="flex items-center gap-2 text-sm text-[#737373] hover:text-rose-400 px-3 py-1.5 rounded-md hover:bg-[#262626] transition-colors"
-              >
-                <Trash2 className="w-4 h-4" /> Clear
-              </button>
-            )}
+      {/* Main Chat Pane */}
+      <div className="flex-1 flex flex-col min-w-0 bg-[var(--bg-canvas)]">
+        {/* Chat Toolbar */}
+        <div className="h-12 px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileDrawerOpen(true)}
+              className="lg:hidden p-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+              aria-label="Open conversations"
+            >
+              <PanelLeftOpen className="w-4 h-4" />
+            </button>
+            <h1 className="text-sm font-semibold truncate text-[var(--text-primary)]">
+              {sessions.find((s) => s.id === activeSessionId)?.title || "AI Chat"}
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => setUseMemory((v) => !v)}
+              title="Include saved project/user memories in chat context"
+              className={`px-2.5 py-1 rounded-md border flex items-center gap-1.5 transition-colors ${
+                useMemory
+                  ? "bg-blue-600/15 border-blue-500/30 text-blue-400"
+                  : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-muted)]"
+              }`}
+            >
+              <Database className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Memory</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDoubleVerify((v) => !v)}
+              title="Enable Double-Engine Verification with independent second model"
+              className={`px-2.5 py-1 rounded-md border flex items-center gap-1.5 transition-colors ${
+                doubleVerify
+                  ? "bg-emerald-600/15 border-emerald-500/30 text-emerald-400"
+                  : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-muted)]"
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Verify</span>
+            </button>
           </div>
         </div>
 
-        {/* Message Stream Area */}
-        <div className="flex-1 overflow-y-auto p-5 md:p-8">
-          <div className="max-w-[850px] mx-auto space-y-7">
-            {messagesLoading && messages.length === 0 ? (
-              <div className="h-64 flex items-center justify-center">
-                <Loader2 className="w-6 h-6 text-[#737373] animate-spin" />
+        {/* Messages Feed */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
+          {messagesLoading ? (
+            <div className="py-16 flex flex-col items-center gap-2 text-xs text-[var(--text-muted)]">
+              <Loader2 className="w-5 h-5 animate-spin text-blue-500" />
+              <span>Loading conversation...</span>
+            </div>
+          ) : messages.length === 0 && !streamingMessage ? (
+            <div className="max-w-xl mx-auto py-16 text-center space-y-4">
+              <div className="w-10 h-10 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-center mx-auto text-blue-400">
+                <MessageSquare className="w-5 h-5" />
               </div>
-            ) : messages.length === 0 && !streamingMessage ? (
-              <div className="py-20 flex flex-col items-center justify-center text-center max-w-md mx-auto space-y-4">
-                <div className="w-10 h-10 rounded-xl bg-[#262626] border border-[#333333] flex items-center justify-center text-[#F5F5F5]">
-                  <Bot className="w-5 h-5 stroke-[1.75]" />
-                </div>
-                <div>
-                  <h3 className="text-xl font-semibold text-[#F5F5F5]">What can I help with today?</h3>
-                  <p className="text-sm text-[#A3A3A3] mt-2">
-                    Ask questions, refactor functions, debug stack traces, or generate code.
-                  </p>
-                </div>
-                
-                <div className="grid grid-cols-1 gap-2 w-full pt-4">
+              <h2 className="text-base font-semibold text-[var(--text-primary)]">Start a conversation</h2>
+              <p className="text-xs text-[var(--text-secondary)]">
+                Ask architecture questions, analyze attached documents, or troubleshoot code.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-left pt-2">
+                {[
+                  "Design a FastAPI + PostgreSQL pagination pattern",
+                  "Review JWT authentication best practices",
+                  "Write pytest tests for an async Python service",
+                  "Explain Python asyncio event loop pitfalls",
+                ].map((promptText) => (
                   <button
-                    onClick={() => handleSendMessage(undefined, "How does ORION AI orchestrate multi-agent tasks?")}
-                    className="bg-[#212121] hover:bg-[#2A2A2A] border border-[#2A2A2A] text-left p-4 rounded-xl text-sm text-[#A3A3A3] hover:text-[#F5F5F5] transition-colors"
+                    key={promptText}
+                    type="button"
+                    onClick={() => sendMessage(promptText)}
+                    className="p-3 rounded-lg bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] transition-colors"
                   >
-                    "How does ORION AI orchestrate multi-agent tasks?"
+                    {promptText}
                   </button>
-                  <button
-                    onClick={() => handleSendMessage(undefined, "Write a clean FastAPI streaming SSE endpoint in Python")}
-                    className="bg-[#212121] hover:bg-[#2A2A2A] border border-[#2A2A2A] text-left p-4 rounded-xl text-sm text-[#A3A3A3] hover:text-[#F5F5F5] transition-colors"
-                  >
-                    "Write a clean FastAPI streaming SSE endpoint in Python..."
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-7">
-                {messages.map((msg, index) => (
-                  <div 
-                    key={index}
-                    className={`flex flex-col ${msg.role === "user" ? "items-end" : "items-start"}`}
-                  >
-                    {/* User message: clean dark rounded pill */}
-                    {msg.role === "user" ? (
-                      <div className="bg-[#262626] text-[#F5F5F5] px-5 py-3 rounded-2xl max-w-[85%] text-[15px] leading-relaxed border border-[#333333]">
-                        <p className="whitespace-pre-wrap">{msg.content}</p>
-                      </div>
-                    ) : (
-                      /* AI response: natural markdown flow on dark page */
-                      <div className="w-full text-left space-y-2">
-                        <div className="flex items-center gap-2.5 text-sm font-semibold text-[#A3A3A3] mb-2">
-                          <Bot className="w-4.5 h-4.5 text-[#F5F5F5]" /> ORION
-                        </div>
-                        <div className="prose dark:prose-invert max-w-none text-[#F5F5F5]">
-                          <ReactMarkdown
-                            components={{
-                              code({ node, className, children, ...props }) {
-                                const match = /language-(\w+)/.exec(className || "");
-                                const codeContent = String(children).replace(/\n$/, "");
-                                const isCopied = copiedCodeMap[codeContent];
-                                
-                                if (match) {
-                                  return (
-                                    <div className="my-3 border border-[#2A2A2A] rounded-xl overflow-hidden bg-[#141414] font-mono text-xs">
-                                      <div className="flex justify-between items-center px-3.5 py-1.5 bg-[#1C1C1C] border-b border-[#2A2A2A] text-[#737373]">
-                                        <span className="uppercase text-[10px] font-mono font-semibold">{match[1]}</span>
-                                        <button 
-                                          onClick={() => copyCodeToClipboard(codeContent)} 
-                                          className="flex items-center gap-1 text-[11px] text-[#A3A3A3] hover:text-white transition-colors"
-                                        >
-                                          {isCopied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                                          {isCopied ? "Copied" : "Copy"}
-                                        </button>
-                                      </div>
-                                      <pre className="p-3.5 overflow-x-auto text-[#E5E5E5] leading-relaxed font-jetbrains">
-                                        <code>{codeContent}</code>
-                                      </pre>
-                                    </div>
-                                  );
-                                }
-                                return (
-                                  <code className="bg-white/10 px-1.5 py-0.5 rounded text-xs font-jetbrains" {...props}>
-                                    {children}
-                                  </code>
-                                );
-                              }
-                            }}
-                          >
-                            {msg.content}
-                          </ReactMarkdown>
-                        </div>
-                        
-                        <div className="flex items-center gap-3 pt-2 text-xs text-[#737373]">
-                          <button 
-                            onClick={() => copyCodeToClipboard(msg.content)}
-                            className="hover:text-[#F5F5F5] transition-colors flex items-center gap-1"
-                          >
-                            <Copy className="w-3 h-3" /> Copy
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
                 ))}
-
-                {/* Streaming Response */}
-                {streamingMessage && (
-                  <div className="w-full text-left space-y-2">
-                    <div className="flex items-center gap-2.5 text-sm font-semibold text-[#A3A3A3] mb-2">
-                      <Bot className="w-4.5 h-4.5 text-[#F5F5F5] animate-pulse" /> ORION
-                    </div>
-                    <div className="prose dark:prose-invert max-w-none text-[#F5F5F5]">
-                      <ReactMarkdown>{streamingMessage}</ReactMarkdown>
+              </div>
+            </div>
+          ) : (
+            <div className="max-w-3xl mx-auto space-y-5">
+              {messages.map((msg, idx) => {
+                const ver = parseVerification(msg.verification_notes);
+                return (
+                  <div
+                    key={msg.id || idx}
+                    className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
+                  >
+                    <div
+                      className={`max-w-[90%] sm:max-w-[82%] rounded-xl px-4 py-3 ${
+                        msg.role === "user"
+                          ? "bg-blue-600 text-white text-sm"
+                          : "bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)] w-full"
+                      }`}
+                    >
+                      {msg.role === "user" ? (
+                        <div className="whitespace-pre-wrap">{msg.content}</div>
+                      ) : (
+                        <>
+                          {renderMarkdownBody(msg.content, `m_${idx}`)}
+                          <div className="mt-2.5 pt-2 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                            <div className="flex items-center gap-2">
+                              {msg.provider && <span>Provider: {msg.provider}</span>}
+                              {ver && (
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border ${
+                                    ver.verified
+                                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                                      : "border-amber-500/30 bg-amber-500/10 text-amber-400"
+                                  }`}
+                                >
+                                  {ver.verified ? `Verified (${ver.secondary_provider})` : "Single-engine only"}
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyCode(msg.content, `full_${idx}`)}
+                              className="hover:text-[var(--text-primary)] flex items-center gap-1"
+                            >
+                              <Copy className="w-3 h-3" />
+                              <span>Copy</span>
+                            </button>
+                          </div>
+                          {ver?.notes && (
+                            <div className="mt-2 p-2.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)]">
+                              <strong className="text-[var(--text-primary)]">Verification Note:</strong> {ver.notes}
+                            </div>
+                          )}
+                        </>
+                      )}
                     </div>
                   </div>
-                )}
-              </div>
-            )}
-            <div ref={messagesEndRef} />
-          </div>
+                );
+              })}
+
+              {streamingMessage && (
+                <div className="flex justify-start">
+                  <div className="w-full max-w-[90%] sm:max-w-[82%] rounded-xl px-4 py-3 bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                    {renderMarkdownBody(streamingMessage, "stream")}
+                  </div>
+                </div>
+              )}
+
+              {lastError && !isGenerating && (
+                <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 flex items-center justify-between text-xs text-rose-300">
+                  <span>{lastError}</span>
+                  <button
+                    type="button"
+                    onClick={handleRetryLast}
+                    className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium flex items-center gap-1"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Retry</span>
+                  </button>
+                </div>
+              )}
+
+              {!isGenerating && !lastError && messages.some((m) => m.role === "assistant") && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handleRetryLast}
+                    className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] flex items-center gap-1"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Regenerate last response</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+          <div ref={messagesEndRef} />
         </div>
 
-        {/* Bottom Input Area (ChatGPT Style) */}
-        <div className="p-4 bg-[#171717] border-t border-[#2A2A2A]">
-          <div className="max-w-[850px] mx-auto space-y-2">
-            
-            {attachedDocId && (
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#262626] border border-[#333333] text-xs text-[#A3A3A3]">
-                <Paperclip className="w-3.5 h-3.5" />
-                <span className="truncate max-w-[150px]">{documents.find(d => d.id === attachedDocId)?.filename || "File"}</span>
-                <button onClick={() => setAttachedDocId(null)} className="hover:text-white p-0.5">
+        {/* Input Composer */}
+        <div className="p-3 sm:p-4 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] shrink-0">
+          <div className="max-w-3xl mx-auto space-y-2">
+            {attachedDoc && (
+              <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs">
+                <Paperclip className="w-3 h-3 text-blue-400" />
+                <span className="truncate max-w-[240px]">{attachedDoc.filename}</span>
+                <button type="button" onClick={() => setAttachedDocId(null)} className="text-[var(--text-muted)] hover:text-[var(--text-primary)]">
                   <X className="w-3 h-3" />
                 </button>
               </div>
             )}
 
-            <form 
-              onSubmit={(e) => handleSendMessage(e)} 
-              className="relative bg-[#212121] border border-[#2A2A2A] rounded-2xl p-3 focus-within:border-[#404040] transition-colors flex flex-col gap-2"
-            >
-              <textarea
-                ref={inputRef}
-                rows={2}
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={handleKeyDown}
-                className="w-full bg-transparent outline-none text-[15px] text-[#F5F5F5] placeholder-[#737373] resize-none leading-relaxed"
-                placeholder="Message ORION..."
-              />
+            <div className="relative flex items-end gap-2 bg-[var(--bg-canvas)] border border-[var(--border-subtle)] focus-within:border-blue-500 rounded-xl p-2">
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowDocSelector((v) => !v)}
+                  title="Attach knowledge document"
+                  className="p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <Paperclip className="w-4 h-4" />
+                </button>
 
-              <div className="flex items-center justify-between pt-1 border-t border-[#2A2A2A]">
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowDocSelector(!showDocSelector)}
-                    className="p-1.5 text-[#737373] hover:text-[#F5F5F5] hover:bg-[#262626] rounded-lg transition-colors"
-                    title="Attach File Context"
-                  >
-                    <Paperclip className="w-4 h-4" />
-                  </button>
-
-                  <AnimatePresence>
-                    {showDocSelector && (
-                      <>
-                        <div className="fixed inset-0 z-10" onClick={() => setShowDocSelector(false)} />
-                        <motion.div 
-                          initial={{ opacity: 0, y: 6 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          exit={{ opacity: 0, y: 6 }}
-                          className="absolute bottom-12 left-0 w-60 bg-[#1C1C1C] border border-[#2A2A2A] rounded-xl shadow-xl py-2 z-20 text-xs"
-                        >
-                          <div className="px-3 py-1 border-b border-[#2A2A2A] text-[10px] font-semibold text-[#737373] uppercase">
-                            Attach Reference Context
-                          </div>
-                          <div className="max-h-40 overflow-y-auto py-1">
-                            {documents.length === 0 ? (
-                              <div className="px-3 py-2 text-[11px] text-[#737373]">No files indexed yet.</div>
-                            ) : (
-                              documents.map((doc) => (
-                                <button
-                                  key={doc.id}
-                                  type="button"
-                                  onClick={() => {
-                                    setAttachedDocId(doc.id);
-                                    setShowDocSelector(false);
-                                  }}
-                                  className="w-full text-left px-3 py-1.5 text-[#A3A3A3] hover:text-white hover:bg-[#262626] truncate block"
-                                >
-                                  {doc.filename}
-                                </button>
-                              ))
-                            )}
-                          </div>
-                        </motion.div>
-                      </>
+                {showDocSelector && (
+                  <div className="absolute bottom-11 left-0 w-64 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-xl p-2 z-20 text-xs">
+                    <div className="font-medium text-[var(--text-secondary)] px-2 py-1">Attach Uploaded Document</div>
+                    {documents.length === 0 ? (
+                      <div className="px-2 py-3 text-[var(--text-muted)]">No uploaded documents yet.</div>
+                    ) : (
+                      <div className="max-h-44 overflow-y-auto space-y-1">
+                        {documents.map((d) => (
+                          <button
+                            key={d.id}
+                            type="button"
+                            onClick={() => {
+                              setAttachedDocId(d.id);
+                              setShowDocSelector(false);
+                            }}
+                            className="w-full text-left px-2 py-1.5 rounded hover:bg-[var(--bg-hover)] truncate"
+                          >
+                            {d.filename}
+                          </button>
+                        ))}
+                      </div>
                     )}
-                  </AnimatePresence>
-                </div>
-
-                {isGenerating ? (
-                  <button
-                    type="button"
-                    onClick={handleStopGeneration}
-                    className="p-2 bg-[#F5F5F5] text-black rounded-xl hover:bg-white transition-colors"
-                    title="Stop Generation"
-                  >
-                    <Square className="w-3.5 h-3.5 fill-black" />
-                  </button>
-                ) : (
-                  <button
-                    type="submit"
-                    disabled={!input.trim()}
-                    className="p-2 bg-[#F5F5F5] text-black rounded-xl hover:bg-white transition-colors disabled:opacity-30 disabled:pointer-events-none"
-                    title="Send Message"
-                  >
-                    <ArrowUp className="w-4 h-4 stroke-[2.5]" />
-                  </button>
+                  </div>
                 )}
               </div>
-            </form>
 
-            <div className="text-center text-xs text-[#737373] mt-1">
-              ORION AI may produce inaccurate info about code or projects.
+              <textarea
+                rows={1}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    sendMessage(input);
+                  }
+                }}
+                placeholder="Message Orion AI... (Enter to send, Shift+Enter for new line)"
+                disabled={isGenerating}
+                className="flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none resize-none max-h-36 py-1.5"
+              />
+
+              {isGenerating ? (
+                <button
+                  type="button"
+                  onClick={handleStop}
+                  className="p-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white shrink-0"
+                  title="Stop generation"
+                >
+                  <Square className="w-4 h-4" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => sendMessage(input)}
+                  disabled={!input.trim()}
+                  className="p-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white shrink-0 disabled:opacity-40"
+                  title="Send message"
+                >
+                  <Send className="w-4 h-4" />
+                </button>
+              )}
             </div>
           </div>
         </div>
-
       </div>
     </div>
+  );
+}
+
+export default function ChatPage() {
+  return (
+    <Suspense fallback={<div className="p-8 text-xs text-[var(--text-muted)]">Loading chat...</div>}>
+      <ChatWorkspaceInner />
+    </Suspense>
   );
 }

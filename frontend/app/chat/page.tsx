@@ -2,6 +2,7 @@
 
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
+import { OrionLogo } from "../../components/Logo";
 
 export default function ChatRedirectPage() {
   const router = useRouter();
@@ -11,11 +12,12 @@ export default function ChatRedirectPage() {
   }, [router]);
 
   return (
-    <div className="min-h-screen bg-[#07050f] text-white flex flex-col items-center justify-center">
-      <div className="w-10 h-10 rounded-xl bg-violet-600 flex items-center justify-center mb-4 animate-pulse">
-        <span className="font-extrabold text-lg font-outfit">O</span>
+    <div className="min-h-screen bg-[#030712] text-[#f8fafc] flex flex-col items-center justify-center font-mono">
+      <OrionLogo size="lg" showText={false} />
+      <div className="flex items-center gap-2 mt-4">
+        <div className="w-3.5 h-3.5 border-2 border-[#00F0FF] border-t-transparent rounded-full animate-spin" />
+        <p className="text-xs text-[#00F0FF] font-mono tracking-widest uppercase font-bold animate-pulse">Opening ORION AI Chat Console...</p>
       </div>
-      <p className="text-xs text-white/40 font-semibold tracking-wider uppercase">Opening ORION AI Chat...</p>
     </div>
   );
 }

@@ -2,120 +2,156 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { api } from "../../../services/api";
+import { CheckCircle2, KeyRound, Loader2 } from "lucide-react";
 import toast from "react-hot-toast";
-import { ArrowLeft, Mail, CheckCircle } from "lucide-react";
-import { motion } from "framer-motion";
 
 export default function ForgotPasswordPage() {
+  const router = useRouter();
   const [email, setEmail] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [submitted, setSubmitted] = useState(false);
+  const [resetToken, setResetToken] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [step, setStep] = useState<"request" | "reset" | "done">("request");
+  const [serverMessage, setServerMessage] = useState("");
+  const [isLoading, setIsLoading] = useState(false);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleRequestToken = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!email) {
-      toast.error("Please enter email address");
-      return;
-    }
-
-    setLoading(true);
+    if (!email.trim()) return;
+    setIsLoading(true);
     try {
-      await api.post("/api/auth/forgot-password", { email });
-      setSubmitted(true);
-      toast.success("Recovery instructions sent!");
+      const res = await api.post("/api/auth/forgot-password", { email: email.trim() });
+      setServerMessage(res.message || "Reset token generated.");
+      if (res.dev_reset_token) {
+        setResetToken(res.dev_reset_token);
+      }
+      setStep("reset");
     } catch (err: any) {
-      toast.error(err.message || "Request failed");
+      toast.error(err.message || "Failed to request reset");
     } finally {
-      setLoading(false);
+      setIsLoading(false);
     }
   };
 
-  if (submitted) {
-    return (
-      <div className="text-center py-4 space-y-4">
-        <motion.div 
-          initial={{ scale: 0.8, opacity: 0 }}
-          animate={{ scale: 1, opacity: 1 }}
-          className="w-12 h-12 rounded-full bg-emerald-500/10 text-emerald-400 flex items-center justify-center mx-auto"
-        >
-          <CheckCircle className="w-6 h-6" />
-        </motion.div>
-        <h3 className="text-base font-semibold text-white font-outfit">Email Dispatched</h3>
-        <p className="text-[11px] text-white/40 leading-relaxed max-w-xs mx-auto">
-          We have dispatched security instructions to <span className="text-white font-semibold">{email}</span>. Please review your folders.
-        </p>
-        <div className="pt-2">
-          <Link
-            href="/auth/login"
-            className="inline-flex items-center gap-2 text-xs text-white/60 hover:text-white transition-colors"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            Back to Login
-          </Link>
-        </div>
-      </div>
-    );
-  }
+  const handleResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetToken.trim() || newPassword.length < 6) {
+      toast.error("Enter a valid token and 6+ character password.");
+      return;
+    }
+    setIsLoading(true);
+    try {
+      await api.post("/api/auth/reset-password", {
+        token: resetToken.trim(),
+        new_password: newPassword,
+      });
+      toast.success("Password updated");
+      setStep("done");
+    } catch (err: any) {
+      toast.error(err.message || "Reset failed");
+    } finally {
+      setIsLoading(false);
+    }
+  };
 
   return (
-    <div className="space-y-7 flex flex-col items-center text-center">
-      {/* Title block */}
-      <div className="space-y-2 mt-4">
-        <h2 className="text-xl md:text-2xl font-semibold tracking-tight text-white font-outfit leading-snug max-w-xs mx-auto">
-          Recover your control credentials.
-        </h2>
-        <p className="text-[11px] text-white/40">
-          Enter your email to verify configuration state and initiate password reset sequence.
+    <div className="w-full max-w-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl p-6 sm:p-8 shadow-xl space-y-6">
+      <div className="space-y-1.5">
+        <h1 className="text-xl font-semibold text-[var(--text-primary)]">Reset Password</h1>
+        <p className="text-xs text-[var(--text-secondary)]">
+          Generate a secure password reset token for your account.
         </p>
       </div>
 
-      {/* Inputs Form */}
-      <form onSubmit={handleSubmit} className="w-full space-y-3.5 text-left">
-        {/* Email Address */}
-        <div className="relative">
-          <span className="absolute inset-y-0 left-0 flex items-center pl-3.5 text-white/40 pointer-events-none">
-            <Mail className="w-4 h-4" />
-          </span>
-          <input
-            type="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            className="w-full bg-[#151518] border border-white/5 focus:border-white/20 focus:ring-1 focus:ring-white/10 rounded-xl py-3 pl-11 pr-4 text-xs text-white placeholder-white/30 outline-none transition-all duration-300"
-            placeholder="enter your mail"
-            required
-          />
+      {step === "request" && (
+        <form onSubmit={handleRequestToken} className="space-y-4">
+          <div>
+            <label htmlFor="reset-email" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+              Account Email
+            </label>
+            <input
+              id="reset-email"
+              type="email"
+              required
+              placeholder="developer@example.com"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-lg text-sm orion-input"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={isLoading}
+            className="w-full py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium flex items-center justify-center gap-2 disabled:opacity-50"
+          >
+            {isLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
+            <span>{isLoading ? "Generating..." : "Request Reset Token"}</span>
+          </button>
+        </form>
+      )}
+
+      {step === "reset" && (
+        <form onSubmit={handleResetPassword} className="space-y-4">
+          <div className="p-3 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)]">
+            {serverMessage}
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+              Reset Token
+            </label>
+            <input
+              type="text"
+              required
+              value={resetToken}
+              onChange={(e) => setResetToken(e.target.value)}
+              placeholder="Paste reset token"
+              className="w-full px-3.5 py-2.5 rounded-lg text-xs font-mono orion-input"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+              New Password (min 6 characters)
+            </label>
+            <input
+              type="password"
+              required
+              minLength={6}
+              maxLength={72}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="Enter new password"
+              className="w-full px-3.5 py-2.5 rounded-lg text-sm orion-input"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={isLoading}
+            className="w-full py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium disabled:opacity-50"
+          >
+            {isLoading ? "Updating..." : "Update Password"}
+          </button>
+        </form>
+      )}
+
+      {step === "done" && (
+        <div className="space-y-4 text-center py-2">
+          <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto" />
+          <p className="text-sm text-[var(--text-primary)]">Your password has been updated.</p>
+          <button
+            onClick={() => router.push("/auth/login")}
+            className="w-full py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium"
+          >
+            Return to Sign In
+          </button>
         </div>
+      )}
 
-        {/* Submit */}
-        <button
-          type="submit"
-          disabled={loading}
-          className="w-full bg-[#1d1d21] hover:bg-[#25252a] text-white/60 hover:text-white border border-white/[0.03] font-semibold text-xs rounded-xl py-3 flex items-center justify-center gap-2 transition-all active:scale-[0.99] disabled:opacity-50"
-        >
-          {loading ? (
-            <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-          ) : (
-            "Send Reset Link"
-          )}
-        </button>
-      </form>
-
-      {/* Back link */}
-      <div className="w-full flex justify-center items-center text-[10px] text-white/40 pt-1">
-        <Link href="/auth/login" className="inline-flex items-center gap-1 hover:text-white transition-colors">
-          <ArrowLeft className="w-3.5 h-3.5" />
+      <div className="text-center text-xs text-[var(--text-secondary)] pt-2 border-t border-[var(--border-subtle)]">
+        <Link href="/auth/login" className="text-blue-400 hover:underline">
           Back to Sign In
         </Link>
       </div>
-
-      {/* Close button at bottom */}
-      <Link
-        href="/"
-        className="text-xs text-white/40 hover:text-white transition-colors mt-4 block"
-      >
-        Close
-      </Link>
     </div>
   );
 }

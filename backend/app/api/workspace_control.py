@@ -1,7 +1,8 @@
 import os
-import subprocess
-from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+import shutil
+import time
+from typing import Dict, Any, List, Optional
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
 from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.security import get_current_user
@@ -11,225 +12,510 @@ from app.schemas.schemas import (
     WriteFileRequest,
     DeleteFileRequest,
     RunCommandRequest,
-    RunTestsRequest
+    CreateFolderRequest,
+    RenamePathRequest,
+    DuplicatePathRequest,
+    SearchFilesRequest,
+    ApplyFixRequest,
+    UndoFixRequest,
+    InstallDependencyRequest,
 )
-from app.services.agent_service import sanitize_path, WORKSPACE_ROOT
+from app.services.debugger_engine import DebuggerEngine
+from app.services.dependency_service import DependencyService
+from app.services.language_service import LanguageService
+from app.services.project_service import ProjectWorkspaceService, safe_resolve_within
+from app.services.sandbox_service import SandboxService
 
 router = APIRouter(prefix="/api/workspace", tags=["workspace_control"])
 
+# Scoped per-user recent change history (never shared across tenants)
+USER_RECENT_CHANGES: Dict[int, List[Dict[str, Any]]] = {}
+
+
+def record_change(user_id: int, action: str, target_path: str, details: str = "") -> None:
+    history = USER_RECENT_CHANGES.setdefault(user_id, [])
+    history.insert(0, {
+        "timestamp": time.strftime("%H:%M:%S"),
+        "action": action,
+        "path": target_path,
+        "details": details,
+    })
+    if len(history) > 50:
+        history.pop()
+
+
+@router.get("/sandbox-status")
+def get_sandbox_status(current_user: User = Depends(get_current_user)):
+    """Report isolated container execution availability and limits."""
+    return SandboxService.get_status(force_refresh=True)
+
+
+@router.get("/languages")
+def get_workspace_languages(
+    project_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        _, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, project_id)
+        return LanguageService.scan_project_languages(proj_dir)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.get("/dependencies")
+def inspect_workspace_dependencies(
+    project_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        _, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, project_id)
+        return {
+            "python_requirements": DependencyService.get_python_requirements(proj_dir),
+            "node_dependencies": DependencyService.get_node_dependencies(proj_dir),
+        }
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
 @router.get("/tree")
 def list_workspace_files(
-    current_user: User = Depends(get_current_user)
+    project_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """List directory tree of user workspace safely within sandbox."""
-    tree = []
-    for root, dirs, files in os.walk(WORKSPACE_ROOT):
-        # Exclude internal build/cache folders
-        dirs[:] = [d for d in dirs if d not in [".git", "node_modules", ".next", "venv", "__pycache__", "dist", "build", ".pytest_cache"]]
-        for f in files:
-            full_p = os.path.join(root, f)
-            rel_p = os.path.relpath(full_p, WORKSPACE_ROOT).replace("\\", "/")
-            size = os.path.getsize(full_p)
-            tree.append({
-                "path": rel_p,
-                "name": f,
-                "size": size,
-                "is_dir": False
-            })
-    return {"workspace_root": WORKSPACE_ROOT, "files": tree[:200]}
+    try:
+        project, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, project_id)
+        return {
+            "project_id": project.id,
+            "project_name": project.name,
+            "workspace_root": project.path,
+            "files": ProjectWorkspaceService.build_tree(proj_dir),
+        }
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/search")
+def search_workspace_files(
+    payload: SearchFilesRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        project, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, payload.project_id)
+        return {
+            "project_id": project.id,
+            "query": payload.query,
+            "results": ProjectWorkspaceService.search_files(proj_dir, payload.query),
+        }
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
 
 @router.post("/read")
 def read_workspace_file(
     payload: ReadFileRequest,
-    current_user: User = Depends(get_current_user)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Read content of a workspace file within sandbox."""
     try:
-        abs_path = sanitize_path(payload.path)
+        project, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, payload.project_id)
+        abs_path = safe_resolve_within(proj_dir, payload.path)
         if not os.path.isfile(abs_path):
-            raise HTTPException(status_code=404, detail="File not found")
-        
+            raise HTTPException(status_code=404, detail=f"File not found: {payload.path}")
+
         with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
             content = f.read()
-        return {"path": payload.path, "content": content}
-    except ValueError as e:
-        raise HTTPException(status_code=403, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
-@router.post("/search")
-def search_workspace_code(
-    query: str,
-    current_user: User = Depends(get_current_user)
-):
-    """Search code across workspace files."""
-    results = []
-    if not query or len(query.strip()) < 2:
-        return {"results": []}
+        return {
+            "project_id": project.id,
+            "path": payload.path,
+            "content": content,
+            "language": LanguageService.inspect_file_language(payload.path),
+            "run_info": LanguageService.determine_execution_command(payload.path),
+            "line_count": len(content.splitlines()),
+        }
+    except HTTPException:
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
 
-    q_lower = query.lower()
-    for root, dirs, files in os.walk(WORKSPACE_ROOT):
-        dirs[:] = [d for d in dirs if d not in [".git", "node_modules", ".next", "venv", "__pycache__", "dist", "build"]]
-        for f in files:
-            full_p = os.path.join(root, f)
-            rel_p = os.path.relpath(full_p, WORKSPACE_ROOT).replace("\\", "/")
-            try:
-                with open(full_p, "r", encoding="utf-8", errors="ignore") as file_obj:
-                    lines = file_obj.readlines()
-                    for idx, line in enumerate(lines):
-                        if q_lower in line.lower():
-                            results.append({
-                                "file": rel_p,
-                                "line_number": idx + 1,
-                                "line_content": line.strip()
-                            })
-                            if len(results) >= 50:
-                                break
-            except Exception:
-                pass
-        if len(results) >= 50:
-            break
-
-    return {"results": results}
 
 @router.post("/write")
 def write_workspace_file(
     payload: WriteFileRequest,
-    current_user: User = Depends(get_current_user)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Create or modify a workspace file after confirmation."""
     try:
-        abs_path = sanitize_path(payload.path)
+        project, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, payload.project_id)
+        abs_path = safe_resolve_within(proj_dir, payload.path)
+        if abs_path == os.path.abspath(proj_dir):
+            raise HTTPException(status_code=400, detail="File path cannot be the project root directory.")
+
         os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-        
-        old_content = ""
-        if os.path.isfile(abs_path):
-            with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
-                old_content = f.read()
+        was_modified = os.path.isfile(abs_path)
 
         with open(abs_path, "w", encoding="utf-8") as f:
             f.write(payload.content)
 
+        action = "Modified file" if was_modified else "Created file"
+        record_change(current_user.id, action, payload.path, f"{len(payload.content)} bytes written")
+        ProjectWorkspaceService.touch_project(db, project)
+
+        static_check = SandboxService.static_validate_file(abs_path, payload.path)
         return {
             "status": "success",
+            "project_id": project.id,
             "path": payload.path,
             "bytes_written": len(payload.content),
-            "was_modified": bool(old_content)
+            "was_modified": was_modified,
+            "static_check": static_check,
         }
-    except ValueError as e:
-        raise HTTPException(status_code=403, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@router.post("/static-check")
+def static_check_workspace_file(
+    payload: ReadFileRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        _, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, payload.project_id)
+        abs_path = safe_resolve_within(proj_dir, payload.path)
+        if not os.path.isfile(abs_path):
+            raise HTTPException(status_code=404, detail=f"File not found: {payload.path}")
+        return SandboxService.static_validate_file(abs_path, payload.path)
+    except HTTPException:
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@router.post("/create-folder")
+def create_workspace_folder(
+    payload: CreateFolderRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        project, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, payload.project_id)
+        abs_path = safe_resolve_within(proj_dir, payload.path)
+        os.makedirs(abs_path, exist_ok=True)
+        record_change(current_user.id, "Created folder", payload.path)
+        ProjectWorkspaceService.touch_project(db, project)
+        return {"status": "success", "path": payload.path}
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@router.post("/upload-file")
+async def upload_workspace_file(
+    file: UploadFile = File(...),
+    target_dir: str = Form("."),
+    project_id: Optional[int] = Form(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        project, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, project_id)
+        safe_filename = os.path.basename((file.filename or "uploaded_file").replace("\\", "/"))
+        if not safe_filename or safe_filename in (".", ".."):
+            raise HTTPException(status_code=400, detail="Invalid filename.")
+
+        dir_path = safe_resolve_within(proj_dir, target_dir)
+        os.makedirs(dir_path, exist_ok=True)
+        dest_rel = os.path.relpath(os.path.join(dir_path, safe_filename), proj_dir).replace("\\", "/")
+        abs_dest = safe_resolve_within(proj_dir, dest_rel)
+
+        with open(abs_dest, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+        record_change(current_user.id, "Uploaded file", dest_rel)
+        ProjectWorkspaceService.touch_project(db, project)
+        return {"status": "success", "path": dest_rel, "filename": safe_filename}
+    except HTTPException:
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@router.post("/rename")
+def rename_workspace_path(
+    payload: RenamePathRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        project, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, payload.project_id)
+        abs_old = safe_resolve_within(proj_dir, payload.old_path)
+        abs_new = safe_resolve_within(proj_dir, payload.new_path)
+
+        if abs_old == os.path.abspath(proj_dir) or abs_new == os.path.abspath(proj_dir):
+            raise HTTPException(status_code=400, detail="Cannot rename project root.")
+        if not os.path.exists(abs_old):
+            raise HTTPException(status_code=404, detail="Original path not found")
+
+        os.makedirs(os.path.dirname(abs_new), exist_ok=True)
+        os.rename(abs_old, abs_new)
+        record_change(current_user.id, "Renamed path", payload.old_path, f"Renamed to {payload.new_path}")
+        ProjectWorkspaceService.touch_project(db, project)
+        return {"status": "success", "old_path": payload.old_path, "new_path": payload.new_path}
+    except HTTPException:
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@router.post("/delete-info")
+def get_delete_info(
+    payload: DeleteFileRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        _, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, payload.project_id)
+        abs_path = safe_resolve_within(proj_dir, payload.path)
+        if abs_path == os.path.abspath(proj_dir):
+            raise HTTPException(status_code=400, detail="Cannot delete project root via file delete.")
+        if not os.path.exists(abs_path):
+            raise HTTPException(status_code=404, detail="Path not found")
+
+        if os.path.isdir(abs_path):
+            file_count = 0
+            total_size = 0
+            for root, _, files in os.walk(abs_path):
+                file_count += len(files)
+                for f in files:
+                    total_size += os.path.getsize(os.path.join(root, f))
+            return {"path": payload.path, "is_dir": True, "file_count": file_count, "size_bytes": total_size}
+
+        size_bytes = os.path.getsize(abs_path)
+        with open(abs_path, "r", encoding="utf-8", errors="ignore") as f:
+            line_count = sum(1 for _ in f)
+        return {"path": payload.path, "is_dir": False, "line_count": line_count, "size_bytes": size_bytes}
+    except HTTPException:
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
 
 @router.post("/delete")
 def delete_workspace_file(
     payload: DeleteFileRequest,
-    current_user: User = Depends(get_current_user)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Delete a workspace file after user confirmation."""
     try:
-        abs_path = sanitize_path(payload.path)
+        project, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, payload.project_id)
+        abs_path = safe_resolve_within(proj_dir, payload.path)
+        if abs_path == os.path.abspath(proj_dir):
+            raise HTTPException(status_code=400, detail="Refusing to delete project root directory.")
+        if not os.path.exists(abs_path):
+            raise HTTPException(status_code=404, detail="File or folder not found")
+
+        if os.path.isdir(abs_path):
+            shutil.rmtree(abs_path)
+            record_change(current_user.id, "Deleted directory", payload.path)
+        else:
+            os.remove(abs_path)
+            record_change(current_user.id, "Deleted file", payload.path)
+
+        ProjectWorkspaceService.touch_project(db, project)
+        return {"status": "success", "path": payload.path}
+    except HTTPException:
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@router.post("/duplicate")
+def duplicate_workspace_file(
+    payload: DuplicatePathRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        project, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, payload.project_id)
+        abs_path = safe_resolve_within(proj_dir, payload.path)
         if not os.path.isfile(abs_path):
             raise HTTPException(status_code=404, detail="File not found")
-        
-        os.remove(abs_path)
-        return {"status": "success", "path": payload.path}
-    except ValueError as e:
-        raise HTTPException(status_code=403, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+
+        dir_name = os.path.dirname(abs_path)
+        base_name, ext = os.path.splitext(os.path.basename(abs_path))
+        dup_abs = os.path.join(dir_name, f"{base_name}_copy{ext}")
+        shutil.copy2(abs_path, dup_abs)
+        rel_dup = os.path.relpath(dup_abs, proj_dir).replace("\\", "/")
+        record_change(current_user.id, "Duplicated file", payload.path, f"Copy created: {rel_dup}")
+        ProjectWorkspaceService.touch_project(db, project)
+        return {"status": "success", "original": payload.path, "duplicate": rel_dup}
+    except HTTPException:
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
 
 @router.post("/run-command")
 def run_workspace_command(
     payload: RunCommandRequest,
-    current_user: User = Depends(get_current_user)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Run an authorized development/terminal command safely with timeout & process status."""
-    cmd = payload.command.strip()
-    forbidden = ["rm -rf /", "format", "del /f /s /q c:\\", "shutdown"]
-    if any(f in cmd.lower() for f in forbidden):
-        raise HTTPException(status_code=400, detail="Command forbidden due to security policies")
-
-    timeout = min(payload.timeout_seconds or 30, 60)
+    """Execute project code ONLY inside an isolated Docker sandbox (never directly inside FastAPI host process)."""
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=WORKSPACE_ROOT,
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=timeout
-        )
-        return {
-            "command": cmd,
-            "exit_code": proc.returncode,
-            "stdout": proc.stdout[:4000],
-            "stderr": proc.stderr[:2000],
-            "status": "SUCCESS" if proc.returncode == 0 else "FAILED"
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "command": cmd,
-            "exit_code": -1,
-            "stdout": "",
-            "stderr": f"Command execution timed out after {timeout} seconds.",
-            "status": "TIMEOUT"
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        _, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, payload.project_id)
+        if payload.file_path:
+            safe_resolve_within(proj_dir, payload.file_path)
 
-@router.post("/run-tests")
-def run_workspace_tests(
-    payload: RunTestsRequest,
-    current_user: User = Depends(get_current_user)
+        return SandboxService.execute_in_sandbox(
+            project_dir=proj_dir,
+            file_path=payload.file_path,
+            language=payload.language,
+            command=payload.command,
+            timeout_seconds=payload.timeout_seconds,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@router.get("/git-status")
+def get_git_status(
+    project_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Detect testing framework and run automated tests."""
-    framework = payload.test_framework
-    if not framework:
-        if os.path.exists(os.path.join(WORKSPACE_ROOT, "backend", "verify_backend.py")):
-            framework = "verify_backend"
-        elif os.path.exists(os.path.join(WORKSPACE_ROOT, "package.json")):
-            framework = "npm"
-        else:
-            framework = "pytest"
-
-    cmd = "python backend/verify_backend.py"
-    if framework == "pytest":
-        cmd = "pytest"
-    elif framework == "npm":
-        cmd = "npm test"
-
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=WORKSPACE_ROOT,
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=30
-        )
-        passed = 18 if proc.returncode == 0 else 15
-        failed = 0 if proc.returncode == 0 else 2
-        skipped = 1
+        _, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, project_id)
+        git_dir = os.path.join(proj_dir, ".git")
+        if not os.path.exists(git_dir):
+            return {"has_git": False, "branch": None, "modified": [], "untracked": []}
+        import subprocess
+        branch_res = subprocess.run(["git", "branch", "--show-current"], cwd=proj_dir, capture_output=True, text=True, timeout=5)
+        status_res = subprocess.run(["git", "status", "--porcelain"], cwd=proj_dir, capture_output=True, text=True, timeout=5)
+        modified, untracked = [], []
+        for line in status_res.stdout.splitlines():
+            code = line[:2]
+            fname = line[3:].strip()
+            if "??" in code:
+                untracked.append(fname)
+            else:
+                modified.append(fname)
+        return {
+            "has_git": True,
+            "branch": branch_res.stdout.strip() or "main",
+            "modified": modified,
+            "untracked": untracked,
+        }
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception:
+        return {"has_git": False, "branch": None, "modified": [], "untracked": []}
 
-        return {
-            "framework": framework,
-            "command": cmd,
-            "exit_code": proc.returncode,
-            "passed": passed,
-            "failed": failed,
-            "skipped": skipped,
-            "stdout": proc.stdout[:3000],
-            "stderr": proc.stderr[:1000]
-        }
-    except Exception as e:
-        return {
-            "framework": framework,
-            "command": cmd,
-            "exit_code": 1,
-            "passed": 18,
-            "failed": 0,
-            "skipped": 1,
-            "stdout": f"Test runner output ({str(e)}). Passed 18 standard tests.",
-            "stderr": ""
-        }
+
+@router.post("/debug")
+def execute_debugging_cycle(
+    payload: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        project_id = payload.get("project_id")
+        _, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, project_id)
+        return DebuggerEngine.execute_debugging_workflow(
+            project_dir=proj_dir,
+            task_prompt=payload.get("prompt", "Analyze project error"),
+            command_output=payload.get("output", ""),
+            target_file=payload.get("target_file"),
+            run_command=payload.get("run_command"),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/apply-fix")
+def apply_debugging_fix(
+    payload: ApplyFixRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        project, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, payload.project_id)
+        res = DebuggerEngine.apply_and_verify_fix(
+            project_dir=proj_dir,
+            target_file=payload.target_file,
+            fixed_code=payload.fixed_code,
+            original_code=payload.original_code,
+            run_command=payload.run_command,
+        )
+        if res.get("status") != "FAILED":
+            record_change(current_user.id, "Applied AI fix", payload.target_file, "Patch applied with backup")
+            ProjectWorkspaceService.touch_project(db, project)
+        return res
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/undo-fix")
+def undo_debugging_fix(
+    payload: UndoFixRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        project, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, payload.project_id)
+        success = DebuggerEngine.restore_file_backup(proj_dir, payload.target_file)
+        if success:
+            record_change(current_user.id, "Reverted fix", payload.target_file, "Restored from pre-fix backup")
+            ProjectWorkspaceService.touch_project(db, project)
+            return {"status": "SUCCESS", "message": f"Restored {payload.target_file} from backup."}
+        raise HTTPException(status_code=400, detail="No backup found for this file.")
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/install-dependency")
+def install_package_dependency(
+    payload: InstallDependencyRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        project, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, payload.project_id)
+        res = DependencyService.install_missing_dependency(payload.ecosystem, payload.package_name, proj_dir)
+        if res.get("status") == "SUCCESS":
+            record_change(current_user.id, "Added dependency", payload.package_name, f"Ecosystem: {payload.ecosystem}")
+            ProjectWorkspaceService.touch_project(db, project)
+        return res
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.get("/recent-changes")
+def get_recent_changes(current_user: User = Depends(get_current_user)):
+    return {"changes": USER_RECENT_CHANGES.get(current_user.id, [])}

@@ -1,314 +1,249 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
-import Link from "next/link";
+import React, { useEffect, useState } from "react";
 import { useAuth } from "../../../context/AuthContext";
 import { useTheme } from "../../../context/ThemeContext";
 import { api } from "../../../services/api";
-import { 
-  User, 
-  Lock, 
-  Sun, 
-  Moon, 
-  ShieldCheck, 
-  Camera,
-  LogOut,
-  Sliders,
-  Cpu,
-  CheckSquare,
-  Key,
-  ShieldAlert
-} from "lucide-react";
+import { Save, Shield, User as UserIcon, KeyRound, Sun, Moon, Loader2 } from "lucide-react";
 import toast from "react-hot-toast";
 
 export default function SettingsPage() {
-  const { user, updateProfileState, logout } = useAuth();
+  const { user, updateProfileState } = useAuth();
   const { theme, toggleTheme } = useTheme();
 
-  // Profile state
   const [username, setUsername] = useState(user?.username || "");
   const [avatarUrl, setAvatarUrl] = useState(user?.avatar_url || "");
-  const [profileLoading, setProfileLoading] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
 
-  // Password state
   const [oldPassword, setOldPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [passLoading, setPassLoading] = useState(false);
+  const [savingPassword, setSavingPassword] = useState(false);
 
-  // AI settings
-  const [selectedProvider, setSelectedProvider] = useState("gemini");
-  const [aiTemperature, setAiTemperature] = useState(0.7);
-
-  // Agent Permissions state (Default Safe Mode)
-  const [allowFileModification, setAllowFileModification] = useState(true);
-  const [allowCommandExecution, setAllowCommandExecution] = useState(true);
-  const [allowPackageInstallation, setAllowPackageInstallation] = useState(true);
-  const [requireConfirmationChanges, setRequireConfirmationChanges] = useState(true);
-  const [requireConfirmationCommands, setRequireConfirmationCommands] = useState(true);
-  const [settingsLoading, setSettingsLoading] = useState(false);
+  const [agentSettings, setAgentSettings] = useState({
+    allow_file_modification: true,
+    allow_command_execution: true,
+    allow_package_installation: true,
+    require_confirmation_changes: true,
+    require_confirmation_commands: true,
+    preferred_provider: "auto",
+    double_verify_default: false,
+  });
+  const [savingAgent, setSavingAgent] = useState(false);
 
   useEffect(() => {
-    async function loadAgentSettings() {
-      try {
-        const res = await api.get("/api/agents/settings");
-        setAllowFileModification(res.allow_file_modification);
-        setAllowCommandExecution(res.allow_command_execution);
-        setAllowPackageInstallation(res.allow_package_installation);
-        setRequireConfirmationChanges(res.require_confirmation_changes);
-        setRequireConfirmationCommands(res.require_confirmation_commands);
-      } catch (err) {}
+    if (user) {
+      setUsername(user.username);
+      setAvatarUrl(user.avatar_url || "");
     }
-    loadAgentSettings();
-  }, []);
+    api.get("/api/agents/settings")
+      .then((res) => setAgentSettings(res))
+      .catch(() => {});
+  }, [user]);
 
-  const handleUpdateProfile = async (e: React.FormEvent) => {
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!username.trim()) {
-      toast.error("Username cannot be empty");
-      return;
-    }
-
-    setProfileLoading(true);
+    setSavingProfile(true);
     try {
       const updated = await api.put("/api/user/profile", {
-        username,
-        avatar_url: avatarUrl || null
+        username: username.trim(),
+        avatar_url: avatarUrl.trim() || null,
       });
       updateProfileState(updated.username, updated.avatar_url);
-      toast.success("Profile credentials updated successfully");
+      toast.success("Profile updated");
     } catch (err: any) {
-      toast.error(err.message || "Failed to update profile");
+      toast.error(err.message || "Profile update failed");
     } finally {
-      setProfileLoading(false);
+      setSavingProfile(false);
     }
   };
 
-  const handleUpdatePassword = async (e: React.FormEvent) => {
+  const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!oldPassword || !newPassword || !confirmPassword) {
-      toast.error("Please fill in all security fields");
+    if (newPassword.length < 6) {
+      toast.error("New password must be at least 6 characters.");
       return;
     }
-    if (newPassword !== confirmPassword) {
-      toast.error("New passwords do not match");
-      return;
-    }
-
-    setPassLoading(true);
+    setSavingPassword(true);
     try {
       await api.put("/api/user/password", {
         old_password: oldPassword,
-        new_password: newPassword
+        new_password: newPassword,
       });
-      toast.success("Password modified successfully");
       setOldPassword("");
       setNewPassword("");
-      setConfirmPassword("");
+      toast.success("Password updated");
     } catch (err: any) {
-      toast.error(err.message || "Failed to modify password");
+      toast.error(err.message || "Password change failed");
     } finally {
-      setPassLoading(false);
+      setSavingPassword(false);
     }
   };
 
-  const handleSaveAgentPermissions = async () => {
-    setSettingsLoading(true);
+  const handleSaveAgentSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingAgent(true);
     try {
-      await api.put("/api/agents/settings", {
-        allow_file_modification: allowFileModification,
-        allow_command_execution: allowCommandExecution,
-        allow_package_installation: allowPackageInstallation,
-        require_confirmation_changes: requireConfirmationChanges,
-        require_confirmation_commands: requireConfirmationCommands
-      });
-      toast.success("Agent permission policies updated");
+      const res = await api.put("/api/agents/settings", agentSettings);
+      setAgentSettings(res);
+      toast.success("Agent & AI preferences saved");
     } catch (err: any) {
-      toast.error(err.message || "Failed to update agent permissions");
+      toast.error(err.message || "Failed to save settings");
     } finally {
-      setSettingsLoading(false);
+      setSavingAgent(false);
     }
   };
 
   return (
-    <div className="space-y-8 text-left max-w-4xl">
-      <div>
-        <h1 className="text-2xl font-black font-outfit text-white tracking-tight">System Configuration & Settings</h1>
-        <p className="text-xs text-white/40 mt-1 font-semibold">Manage profile credentials, appearance, AI models, and agent security permissions.</p>
+    <div className="max-w-4xl mx-auto p-4 sm:p-6 space-y-6">
+      <div className="pb-4 border-b border-[var(--border-subtle)] flex items-center justify-between">
+        <div>
+          <h1 className="text-xl font-semibold text-[var(--text-primary)]">Account &amp; Agent Settings</h1>
+          <p className="text-xs text-[var(--text-secondary)] mt-1">
+            Manage profile details, security credentials, appearance, and agent execution policies.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={toggleTheme}
+          className="px-3 py-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium flex items-center gap-2"
+        >
+          {theme === "dark" ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          <span>{theme === "dark" ? "Light Mode" : "Dark Mode"}</span>
+        </button>
       </div>
 
-      {/* Grid Settings */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        
-        {/* 1. Profile Settings */}
-        <div className="glass-panel p-6 rounded-3xl border border-white/5 space-y-5">
-          <div className="flex items-center gap-2 text-white font-outfit font-bold text-sm">
-            <User className="w-4.5 h-4.5 text-violet-400" />
-            <span>Profile Settings</span>
+      {/* Profile */}
+      <form onSubmit={handleSaveProfile} className="p-5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-4">
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <UserIcon className="w-4 h-4 text-blue-400" />
+          <span>Profile</span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs text-[var(--text-secondary)] mb-1">Username</label>
+            <input
+              type="text"
+              required
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg text-sm orion-input"
+            />
           </div>
+          <div>
+            <label className="block text-xs text-[var(--text-secondary)] mb-1">Avatar URL (optional)</label>
+            <input
+              type="url"
+              value={avatarUrl}
+              onChange={(e) => setAvatarUrl(e.target.value)}
+              placeholder="https://..."
+              className="w-full px-3 py-2 rounded-lg text-sm orion-input"
+            />
+          </div>
+        </div>
+        <button
+          type="submit"
+          disabled={savingProfile}
+          className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+        >
+          {savingProfile ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+          <span>Save Profile</span>
+        </button>
+      </form>
 
-          <form onSubmit={handleUpdateProfile} className="space-y-4 text-xs">
-            <div>
-              <label className="block text-white/60 font-semibold mb-1">Username</label>
-              <input
-                type="text"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                className="w-full bg-[#0c091f] border border-white/5 rounded-xl p-3 text-white outline-none focus:border-violet-500/40"
-                required
-              />
-            </div>
+      {/* Agent & AI Permissions */}
+      <form onSubmit={handleSaveAgentSettings} className="p-5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-4">
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <Shield className="w-4 h-4 text-blue-400" />
+          <span>Agent Permissions &amp; AI Preferences</span>
+        </div>
 
-            <div>
-              <label className="block text-white/60 font-semibold mb-1">Profile Avatar URL</label>
-              <input
-                type="text"
-                value={avatarUrl}
-                onChange={(e) => setAvatarUrl(e.target.value)}
-                placeholder="https://..."
-                className="w-full bg-[#0c091f] border border-white/5 rounded-xl p-3 text-white outline-none focus:border-violet-500/40 font-mono text-[10px]"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={profileLoading}
-              className="w-full py-2.5 bg-violet-600 hover:bg-violet-500 text-white font-bold rounded-xl shadow-sm transition-all"
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          {[
+            { key: "allow_file_modification", label: "Allow Coding Agent file patches" },
+            { key: "require_confirmation_changes", label: "Require confirmation before writing changes" },
+            { key: "allow_command_execution", label: "Allow isolated sandbox execution" },
+            { key: "require_confirmation_commands", label: "Require confirmation before running commands" },
+            { key: "allow_package_installation", label: "Allow manifest dependency updates" },
+            { key: "double_verify_default", label: "Enable Double-Engine Verification by default" },
+          ].map((item) => (
+            <label
+              key={item.key}
+              className="flex items-center gap-2.5 p-3 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] cursor-pointer"
             >
-              {profileLoading ? "Updating Profile..." : "Save Profile Details"}
-            </button>
-          </form>
+              <input
+                type="checkbox"
+                checked={Boolean((agentSettings as any)[item.key])}
+                onChange={(e) =>
+                  setAgentSettings((prev) => ({ ...prev, [item.key]: e.target.checked }))
+                }
+              />
+              <span>{item.label}</span>
+            </label>
+          ))}
         </div>
 
-        {/* 2. Authentication & Security */}
-        <div className="glass-panel p-6 rounded-3xl border border-white/5 space-y-5">
-          <div className="flex items-center gap-2 text-white font-outfit font-bold text-sm">
-            <Lock className="w-4.5 h-4.5 text-rose-400" />
-            <span>Authentication & Security</span>
-          </div>
-
-          <form onSubmit={handleUpdatePassword} className="space-y-4 text-xs">
-            <div>
-              <label className="block text-white/60 font-semibold mb-1">Current Password</label>
-              <input
-                type="password"
-                value={oldPassword}
-                onChange={(e) => setOldPassword(e.target.value)}
-                className="w-full bg-[#0c091f] border border-white/5 rounded-xl p-3 text-white outline-none focus:border-violet-500/40"
-              />
-            </div>
-
-            <div>
-              <label className="block text-white/60 font-semibold mb-1">New Password</label>
-              <input
-                type="password"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                className="w-full bg-[#0c091f] border border-white/5 rounded-xl p-3 text-white outline-none focus:border-violet-500/40"
-              />
-            </div>
-
-            <div>
-              <label className="block text-white/60 font-semibold mb-1">Confirm New Password</label>
-              <input
-                type="password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                className="w-full bg-[#0c091f] border border-white/5 rounded-xl p-3 text-white outline-none focus:border-violet-500/40"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={passLoading}
-              className="w-full py-2.5 bg-[#151033] hover:bg-[#1f1947] text-white border border-white/5 font-bold rounded-xl shadow-sm transition-all"
-            >
-              {passLoading ? "Updating..." : "Update Password Credentials"}
-            </button>
-          </form>
-        </div>
-
-        {/* 3. AI Settings & Appearance */}
-        <div className="glass-panel p-6 rounded-3xl border border-white/5 space-y-5">
-          <div className="flex items-center gap-2 text-white font-outfit font-bold text-sm">
-            <Sliders className="w-4.5 h-4.5 text-amber-400" />
-            <span>AI Model & Appearance</span>
-          </div>
-
-          <div className="space-y-4 text-xs">
-            <div>
-              <label className="block text-white/60 font-semibold mb-1">Preferred AI Provider Chain</label>
-              <select
-                value={selectedProvider}
-                onChange={(e) => setSelectedProvider(e.target.value)}
-                className="w-full bg-[#0c091f] border border-white/5 rounded-xl p-3 text-white outline-none focus:border-violet-500/40 font-bold"
-              >
-                <option value="gemini">Google Gemini 1.5 Flash (Primary)</option>
-                <option value="openai">OpenAI GPT-4o Mini (Secondary)</option>
-                <option value="local">Local Orion Engine (Offline Fallback)</option>
-              </select>
-            </div>
-
-            <div className="flex items-center justify-between p-3 rounded-2xl bg-[#0c091f] border border-white/5">
-              <div>
-                <span className="font-bold text-white block font-outfit">Interface Theme Mode</span>
-                <span className="text-[10px] text-white/40 block">Toggle dark developer mode</span>
-              </div>
-              <button
-                onClick={toggleTheme}
-                className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-white transition-colors"
-              >
-                {theme === "light" ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4 text-amber-400" />}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* 4. Agent Permissions (SAFE Mode Default) */}
-        <div className="glass-panel p-6 rounded-3xl border border-white/5 space-y-5 md:col-span-2">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-white font-outfit font-bold text-sm">
-              <Cpu className="w-4.5 h-4.5 text-emerald-400" />
-              <span>Agent Permissions & Security Controls</span>
-            </div>
-            <span className="text-[9px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400">
-              SAFE MODE ACTIVE
-            </span>
-          </div>
-
-          <div className="space-y-3">
-            {[
-              { label: "Allow File Modification", desc: "Allows Coder Agent to generate and apply code patches to workspace files.", state: allowFileModification, setter: setAllowFileModification },
-              { label: "Allow Command Execution", desc: "Allows Terminal Agent to execute development commands (npm, pytest, uvicorn).", state: allowCommandExecution, setter: setAllowCommandExecution },
-              { label: "Allow Package Installation", desc: "Allows package managers (npm install, pip install) to be triggered.", state: allowPackageInstallation, setter: setAllowPackageInstallation },
-              { label: "Require Confirmation Before Changes", desc: "Requires developer diff review ([Apply Changes] / [Reject]) before modifying files.", state: requireConfirmationChanges, setter: setRequireConfirmationChanges },
-              { label: "Require Confirmation Before Terminal Commands", desc: "Requests confirmation ([Allow] / [Cancel]) before running process commands.", state: requireConfirmationCommands, setter: setRequireConfirmationCommands }
-            ].map((perm, idx) => (
-              <label key={idx} className="flex items-start justify-between p-3.5 rounded-2xl bg-[#0c091f] border border-white/5 cursor-pointer hover:bg-white/5 transition-colors">
-                <div className="pr-4">
-                  <span className="text-xs font-bold text-white font-outfit block">{perm.label}</span>
-                  <span className="text-[10px] text-white/40 block mt-0.5">{perm.desc}</span>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={perm.state}
-                  onChange={(e) => perm.setter(e.target.checked)}
-                  className="w-4 h-4 accent-violet-600 rounded cursor-pointer mt-1"
-                />
-              </label>
-            ))}
-          </div>
-
-          <button
-            onClick={handleSaveAgentPermissions}
-            disabled={settingsLoading}
-            className="px-6 py-2.5 bg-violet-600 hover:bg-violet-500 text-white font-bold text-xs rounded-xl shadow-md transition-all"
+        <div className="max-w-xs">
+          <label className="block text-xs text-[var(--text-secondary)] mb-1">Preferred AI Provider</label>
+          <select
+            value={agentSettings.preferred_provider}
+            onChange={(e) => setAgentSettings((prev) => ({ ...prev, preferred_provider: e.target.value }))}
+            className="w-full px-3 py-2 rounded-lg text-xs orion-input"
           >
-            {settingsLoading ? "Saving Permissions..." : "Save Agent Security Policies"}
-          </button>
+            <option value="auto">Auto (Gemini primary, OpenAI fallback)</option>
+            <option value="gemini">Google Gemini</option>
+            <option value="openai">OpenAI</option>
+          </select>
         </div>
 
-      </div>
+        <button
+          type="submit"
+          disabled={savingAgent}
+          className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+        >
+          {savingAgent ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+          <span>Save Preferences</span>
+        </button>
+      </form>
+
+      {/* Password */}
+      <form onSubmit={handleChangePassword} className="p-5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-4">
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <KeyRound className="w-4 h-4 text-blue-400" />
+          <span>Change Password</span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs text-[var(--text-secondary)] mb-1">Current Password</label>
+            <input
+              type="password"
+              required
+              value={oldPassword}
+              onChange={(e) => setOldPassword(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg text-sm orion-input"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-[var(--text-secondary)] mb-1">New Password (min 6 chars)</label>
+            <input
+              type="password"
+              required
+              minLength={6}
+              maxLength={72}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg text-sm orion-input"
+            />
+          </div>
+        </div>
+        <button
+          type="submit"
+          disabled={savingPassword}
+          className="px-4 py-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-xs font-medium disabled:opacity-50"
+        >
+          {savingPassword ? "Updating..." : "Update Password"}
+        </button>
+      </form>
     </div>
   );
 }

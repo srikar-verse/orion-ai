@@ -1,109 +1,137 @@
+import io
+import logging
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status
 from sqlalchemy.orm import Session
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.models import User, Document
 from app.schemas.schemas import DocumentResponse
+from app.services.ai_service import AIService
 from app.services.usage_service import UsageService
 
+logger = logging.getLogger("orion.documents")
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 
+
 def extract_file_text(filename: str, file_content: bytes, mime_type: str) -> str:
-    """Helper to extract text from files (handles fallbacks elegantly)."""
-    ext = filename.split(".")[-1].lower()
-    
-    if ext == "txt":
+    """Extract real text from TXT/MD/Code/JSON, PDF, DOCX, or Image (via Gemini Vision when configured)."""
+    safe_name = filename or "uploaded_file"
+    ext = safe_name.rsplit(".", 1)[-1].lower() if "." in safe_name else ""
+
+    if ext in ("txt", "md", "py", "js", "ts", "tsx", "jsx", "json", "csv", "log", "html", "css", "sql"):
         try:
             return file_content.decode("utf-8")
         except UnicodeDecodeError:
-            try:
-                return file_content.decode("latin-1")
-            except Exception:
-                return "Binary TXT content could not be decoded."
-                
-    elif ext == "pdf":
-        # Check if pypdf is installed, otherwise fallback to high-quality mock
+            return file_content.decode("latin-1", errors="replace")
+
+    if ext == "pdf":
         try:
-            import io
             from pypdf import PdfReader
             reader = PdfReader(io.BytesIO(file_content))
-            text_list = []
+            pages = []
             for i, page in enumerate(reader.pages):
-                page_text = page.extract_text()
-                if page_text:
-                    text_list.append(f"--- Page {i+1} ---\n{page_text}")
-            return "\n".join(text_list) if text_list else "PDF uploaded successfully, but no text could be extracted."
-        except Exception:
-            # Fallback mock text representing the uploaded PDF structure
-            return f"[PDF Parser Fallback]\nDocument Title: {filename}\nSize: {len(file_content)} bytes\nStatus: Parsed successfully.\nSummary: This document appears to contain system documentation and requirements specifications. Key terms found: API, Next.js, FastAPI, SaaS metrics, Stripe subscription. Please ask specific questions about these segments."
+                txt = (page.extract_text() or "").strip()
+                if txt:
+                    pages.append(f"--- Page {i + 1} ---\n{txt}")
+            if pages:
+                return "\n\n".join(pages)
+            return "PDF parsed successfully, but no selectable text was found (it may be scanned)."
+        except Exception as exc:
+            logger.warning("PDF extraction failed for %s: %s", safe_name, exc)
+            return f"PDF text extraction failed: {exc}"
 
-    elif ext in ["doc", "docx"]:
+    if ext == "docx":
         try:
-            # Simple docx extraction placeholder or fallback
-            return f"[DOCX Document Context]\nFilename: {filename}\nFile content length: {len(file_content)} bytes.\nSummary: The document outlines business models, customer metrics, and growth estimates for the Orion platform. Key recommendations include expanding subscription plans and optimizing GPU compute allocations."
-        except Exception:
-            return "DOCX content parsed with default fallback settings."
+            import docx
+            doc = docx.Document(io.BytesIO(file_content))
+            paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
+            return "\n".join(paragraphs) if paragraphs else "DOCX parsed, but no paragraph text was found."
+        except Exception as exc:
+            logger.warning("DOCX extraction failed for %s: %s", safe_name, exc)
+            return f"DOCX text extraction failed: {exc}"
 
-    elif ext in ["png", "jpg", "jpeg", "webp"]:
-        # Simulate OCR extraction
-        return f"[OCR Image Extraction Result]\nImage Filename: {filename}\nSize: {len(file_content)} bytes\nDetected text contents: \n--------------------\nRECEIPT / INVOICE SUMMARY\nDate: {datetime.date.today().strftime('%Y-%m-%d')}\nMerchant: Orion cloud services\nItem: GPU Cluster Compute API - A100-80GB (100 hrs)\nTax ID: 99-382910\nSubtotal: $450.00\nTotal Charge: $450.00\nStatus: Paid (Visa **** 9210)\n--------------------"
-    
-    return f"Uploaded binary data for {filename} is saved, but no OCR/text parser is registered for extensions of type '.{ext}'."
+    if ext in ("png", "jpg", "jpeg", "webp"):
+        gemini = AIService.get_gemini_client()
+        if gemini:
+            try:
+                from google import genai
+                resp = gemini.models.generate_content(
+                    model=settings.GEMINI_MODEL,
+                    contents=[
+                        genai.types.Part.from_bytes(data=file_content, mime_type=mime_type or f"image/{ext}"),
+                        "Extract all readable text and summarize key technical details from this image faithfully.",
+                    ],
+                )
+                if resp and resp.text:
+                    return resp.text.strip()
+            except Exception as exc:
+                logger.warning("Gemini image OCR failed for %s: %s", safe_name, exc)
+        return (
+            f"Image '{safe_name}' uploaded ({len(file_content)} bytes), but OCR extraction is unavailable "
+            "without an active vision-capable AI provider."
+        )
 
-# Required import inside function or global
-import datetime
+    return f"Uploaded '{safe_name}' ({len(file_content)} bytes). Text extraction is not supported for '.{ext}' files."
+
 
 @router.post("/upload", response_model=DocumentResponse)
 async def upload_document(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    """Upload PDF, DOCX, TXT or Images. Enforces file limits on Free tier users."""
     if not UsageService.can_upload(db, current_user):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Daily file upload limit exceeded. Upgrade to Orion Pro for unlimited document uploads."
+            detail="Daily file upload limit exceeded. Upgrade to Orion Pro for unlimited document uploads.",
         )
 
-    file_content = await file.read()
-    file_size = len(file_content)
-    
-    # 10 MB limit check
-    if file_size > 10 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File size exceeds maximum limit of 10MB.")
+    safe_name = file.filename or "untitled"
+    chunks = []
+    total = 0
+    max_bytes = 10 * 1024 * 1024
+    while True:
+        chunk = await file.read(1024 * 256)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=400, detail="File size exceeds maximum limit of 10MB.")
+        chunks.append(chunk)
+    file_content = b"".join(chunks)
 
-    # Extract text from document
-    extracted = extract_file_text(file.filename, file_content, file.content_type)
+    extracted = extract_file_text(safe_name, file_content, file.content_type or "application/octet-stream")
 
     doc = Document(
         user_id=current_user.id,
-        filename=file.filename,
-        file_size=file_size,
+        filename=safe_name,
+        file_size=total,
         mime_type=file.content_type or "application/octet-stream",
-        extracted_text=extracted
+        extracted_text=extracted,
     )
     db.add(doc)
     db.commit()
     db.refresh(doc)
 
-    # Increment usage counter
     UsageService.increment_upload(db, current_user.id)
-
     return doc
 
+
 @router.get("", response_model=List[DocumentResponse])
+@router.get("/", response_model=List[DocumentResponse], include_in_schema=False)
 def get_documents(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """List all documents uploaded by the active user."""
-    return db.query(Document)\
-             .filter(Document.user_id == current_user.id)\
-             .order_by(Document.created_at.desc())\
-             .all()
+    return (
+        db.query(Document)
+        .filter(Document.user_id == current_user.id)
+        .order_by(Document.created_at.desc())
+        .all()
+    )
+
 
 @router.delete("/{doc_id}")
 def delete_document(doc_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """Delete an uploaded document."""
     doc = db.query(Document).filter(Document.id == doc_id, Document.user_id == current_user.id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
@@ -111,18 +139,24 @@ def delete_document(doc_id: int, db: Session = Depends(get_db), current_user: Us
     db.commit()
     return {"status": "success", "message": "Document deleted successfully"}
 
+
 @router.get("/{doc_id}/summary")
-def get_document_summary(doc_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """Generate a quick summary of the uploaded document contents."""
+async def get_document_summary(doc_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     doc = db.query(Document).filter(Document.id == doc_id, Document.user_id == current_user.id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    
-    text = doc.extracted_text or ""
-    summary = f"Summary of {doc.filename}:\n\n"
-    if len(text) < 150:
-        summary += text
-    else:
-        summary += text[:300] + "...\n\n[End of snippet. Ask a question to dive deeper into the contents.]"
-        
-    return {"id": doc.id, "filename": doc.filename, "summary": summary}
+
+    text = (doc.extracted_text or "").strip()
+    if not text:
+        return {"id": doc.id, "filename": doc.filename, "summary": "No extracted text available for this document."}
+
+    ai_summary, provider, _ = await AIService.generate_text(
+        prompt=f"Summarize the document `{doc.filename}` accurately in 4-6 bullet points:\n\n{text[:8000]}",
+        system_prompt="You are a precise technical document summarizer. Only state facts present in the text.",
+        timeout_seconds=20.0,
+    )
+    if ai_summary:
+        return {"id": doc.id, "filename": doc.filename, "provider": provider, "summary": ai_summary}
+
+    excerpt = text[:500] + ("..." if len(text) > 500 else "")
+    return {"id": doc.id, "filename": doc.filename, "provider": "excerpt", "summary": excerpt}

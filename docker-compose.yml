@@ -1,51 +1,64 @@
-version: '3.8'
-
 services:
   db:
     image: postgres:15-alpine
     container_name: orion_postgres_db
-    restart: always
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: orionpassword123
-      POSTGRES_DB: oriondb
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-orion_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-oriondb}
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-oriondb}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
     container_name: orion_backend_api
-    restart: always
+    restart: unless-stopped
     environment:
-      - DATABASE_URL=postgresql://postgres:orionpassword123@db:5432/oriondb
-      - SECRET_KEY=super-secret-orion-ai-key-change-in-production
-      - STRIPE_API_KEY=sk_test_placeholder_orion_key
-      - STRIPE_WEBHOOK_SECRET=whsec_placeholder
-      # Add OpenAI API Key if you want real model routing:
-      # - OPENAI_API_KEY=your-openai-api-key
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:orion_dev_password@db:5432/oriondb}
+      SECRET_KEY: ${SECRET_KEY:-dev-only-orion-secret-change-in-production}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      STRIPE_API_KEY: ${STRIPE_API_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_PRICE_ID: ${STRIPE_PRICE_ID:-}
+      ALLOW_DEV_BILLING: ${ALLOW_DEV_BILLING:-false}
+      ORION_WORKSPACES_ROOT: /app/workspaces
     ports:
       - "8000:8000"
+    volumes:
+      - workspaces_data:/app/workspaces
     depends_on:
-      - db
+      db:
+        condition: service_healthy
 
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
       args:
-        - NEXT_PUBLIC_API_URL=http://localhost:8000
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+        NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID:-}
     container_name: orion_frontend_ui
-    restart: always
+    restart: unless-stopped
     ports:
       - "3000:3000"
-    environment:
-      - PORT=3000
     depends_on:
       - backend
 
 volumes:
   pgdata:
+  workspaces_data:

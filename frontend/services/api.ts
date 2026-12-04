@@ -1,86 +1,117 @@
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
 
 interface RequestOptions {
   method?: string;
-  body?: any;
+  body?: unknown;
   headers?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
-async function request(endpoint: string, options: RequestOptions = {}) {
-  const url = `${API_BASE_URL}${endpoint}`;
-  const headers = { ...options.headers };
+export interface SSEEventCallbacks {
+  onChunk?: (text: string, raw?: Record<string, unknown>) => void;
+  onEvent?: (data: Record<string, unknown>) => void;
+  onDone: () => void;
+  onError: (error: Error) => void;
+  signal?: AbortSignal;
+}
 
-  // Set default content type to JSON if not uploading FormData
-  if (!(options.body instanceof FormData)) {
+function getAuthToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem("orion_token");
+}
+
+function handleUnauthorized(status: number) {
+  if (status === 401 && typeof window !== "undefined") {
+    localStorage.removeItem("orion_token");
+    window.dispatchEvent(new CustomEvent("orion:unauthorized"));
+  }
+}
+
+async function request<T = any>(endpoint: string, options: RequestOptions = {}): Promise<T> {
+  const url = `${API_BASE_URL}${endpoint}`;
+  const headers: Record<string, string> = { ...options.headers };
+
+  if (!(options.body instanceof FormData) && options.body !== undefined) {
     headers["Content-Type"] = "application/json";
   }
 
-  // Inject token if stored
-  if (typeof window !== "undefined") {
-    const token = localStorage.getItem("orion_token");
-    if (token) {
-      headers["Authorization"] = `Bearer ${token}`;
-    }
+  const token = getAuthToken();
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
   }
 
   const fetchOptions: RequestInit = {
     method: options.method || "GET",
     headers,
+    signal: options.signal,
   };
 
-  if (options.body) {
+  if (options.body !== undefined) {
     fetchOptions.body = options.body instanceof FormData ? options.body : JSON.stringify(options.body);
   }
 
   const response = await fetch(url, fetchOptions);
 
   if (!response.ok) {
-    let errorMessage = "An error occurred";
+    handleUnauthorized(response.status);
+    let errorMessage = `Request failed (${response.status})`;
     try {
       const errorData = await response.json();
-      errorMessage = errorData.detail || errorMessage;
-    } catch (e) {
+      if (typeof errorData.detail === "string") {
+        errorMessage = errorData.detail;
+      } else if (Array.isArray(errorData.detail)) {
+        errorMessage = errorData.detail.map((d: any) => d.msg || String(d)).join("; ");
+      }
+    } catch {
       errorMessage = response.statusText || errorMessage;
     }
     throw new Error(errorMessage);
   }
 
-  // Handle empty responses
   if (response.status === 204) {
-    return null;
+    return null as T;
   }
 
   return response.json();
 }
 
 export const api = {
-  get: (endpoint: string, headers?: Record<string, string>) => request(endpoint, { method: "GET", headers }),
-  post: (endpoint: string, body: any, headers?: Record<string, string>) => request(endpoint, { method: "POST", body, headers }),
-  put: (endpoint: string, body: any, headers?: Record<string, string>) => request(endpoint, { method: "PUT", body, headers }),
-  delete: (endpoint: string, headers?: Record<string, string>) => request(endpoint, { method: "DELETE", headers }),
+  get: <T = any>(endpoint: string, headers?: Record<string, string>) =>
+    request<T>(endpoint, { method: "GET", headers }),
+  post: <T = any>(endpoint: string, body?: unknown, headers?: Record<string, string>) =>
+    request<T>(endpoint, { method: "POST", body, headers }),
+  put: <T = any>(endpoint: string, body?: unknown, headers?: Record<string, string>) =>
+    request<T>(endpoint, { method: "PUT", body, headers }),
+  delete: <T = any>(endpoint: string, headers?: Record<string, string>) =>
+    request<T>(endpoint, { method: "DELETE", headers }),
   getBaseUrl: () => API_BASE_URL,
 
-  /**
-   * Streams content from an SSE endpoint using fetch and ReadableStream reader.
-   * This allows injecting authorization headers.
-   */
   async streamSSE(
     endpoint: string,
-    body: any,
-    onChunk: (text: string) => void,
-    onDone: () => void,
-    onError: (error: Error) => void
+    body: unknown,
+    onChunkOrCallbacks: ((text: string) => void) | SSEEventCallbacks,
+    onDoneArg?: () => void,
+    onErrorArg?: (error: Error) => void,
+    signalArg?: AbortSignal
   ) {
+    const callbacks: SSEEventCallbacks =
+      typeof onChunkOrCallbacks === "function"
+        ? {
+            onChunk: (t) => onChunkOrCallbacks(t),
+            onDone: onDoneArg || (() => {}),
+            onError: onErrorArg || (() => {}),
+            signal: signalArg,
+          }
+        : onChunkOrCallbacks;
+
     const url = `${API_BASE_URL}${endpoint}`;
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
     };
 
-    if (typeof window !== "undefined") {
-      const token = localStorage.getItem("orion_token");
-      if (token) {
-        headers["Authorization"] = `Bearer ${token}`;
-      }
+    const token = getAuthToken();
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
     }
 
     try {
@@ -88,24 +119,53 @@ export const api = {
         method: "POST",
         headers,
         body: JSON.stringify(body),
+        signal: callbacks.signal,
       });
 
       if (!response.ok) {
-        let errorMsg = "Failed to open stream";
+        handleUnauthorized(response.status);
+        let errorMsg = `Stream error (${response.status})`;
         try {
           const err = await response.json();
           errorMsg = err.detail || errorMsg;
-        } catch (e) {}
+        } catch {
+          errorMsg = response.statusText || errorMsg;
+        }
         throw new Error(errorMsg);
       }
 
       if (!response.body) {
-        throw new Error("ReadableStream is not supported on this response");
+        throw new Error("ReadableStream is not supported on this response.");
       }
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder("utf-8");
       let buffer = "";
+
+      const processLine = (rawLine: string): "done" | "error" | "ok" => {
+        const cleanLine = rawLine.trim();
+        if (!cleanLine || !cleanLine.startsWith("data:")) return "ok";
+        const data = cleanLine.slice(5).trim();
+        if (data === "[DONE]") {
+          return "done";
+        }
+        try {
+          const parsed = JSON.parse(data);
+          if (parsed.error) {
+            callbacks.onError(new Error(String(parsed.error)));
+            return "error";
+          }
+          if (callbacks.onEvent) {
+            callbacks.onEvent(parsed);
+          }
+          if (typeof parsed.content === "string" && callbacks.onChunk) {
+            callbacks.onChunk(parsed.content, parsed);
+          }
+        } catch {
+          // Ignore incomplete/malformed JSON fragments
+        }
+        return "ok";
+      };
 
       while (true) {
         const { done, value } = await reader.read();
@@ -113,36 +173,32 @@ export const api = {
 
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
-        // Keep the last partial line in the buffer
         buffer = lines.pop() || "";
 
         for (const line of lines) {
-          const cleanLine = line.trim();
-          if (!cleanLine) continue;
-
-          if (cleanLine.startsWith("data: ")) {
-            const data = cleanLine.substring(6).trim();
-            if (data === "[DONE]") {
-              onDone();
-              return;
-            }
-            try {
-              const parsed = JSON.parse(data);
-              if (parsed.content) {
-                onChunk(parsed.content);
-              } else if (parsed.error) {
-                onError(new Error(parsed.error));
-                return;
-              }
-            } catch (e) {
-              // Not JSON, or malformed
-            }
+          const res = processLine(line);
+          if (res === "done") {
+            callbacks.onDone();
+            return;
+          }
+          if (res === "error") {
+            return;
           }
         }
       }
-      onDone();
+
+      if (buffer.trim()) {
+        const res = processLine(buffer);
+        if (res === "error") return;
+      }
+
+      callbacks.onDone();
     } catch (err: any) {
-      onError(err);
+      if (err?.name === "AbortError") {
+        callbacks.onDone();
+        return;
+      }
+      callbacks.onError(err instanceof Error ? err : new Error(String(err)));
     }
-  }
+  },
 };

@@ -1,40 +1,58 @@
-import os
-from dotenv import load_dotenv
-load_dotenv()  # Load .env before anything else reads os.getenv()
-
+import sys
+import io
+import logging
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.core.database import init_db
-from app.api import auth, chat, documents, workspace, user, stripe, agents, workspace_control
 
-# Initialize FastAPI App
-app = FastAPI(
-    title="Orion AI API",
-    description="Production-Ready API Gateway for the Orion AI SaaS application",
-    version="1.0.0"
+if sys.platform == "win32" and "pytest" not in sys.modules:
+    if hasattr(sys.stdout, "buffer") and getattr(sys.stdout, "encoding", "").lower() != "utf-8":
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "buffer") and getattr(sys.stderr, "encoding", "").lower() != "utf-8":
+        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+
+from app.core.config import settings
+from app.core.database import init_db, check_db_health
+from app.services.ai_service import AIService
+from app.services.sandbox_service import SandboxService
+from app.api import (
+    auth,
+    chat,
+    documents,
+    workspace,
+    user,
+    stripe,
+    agents,
+    workspace_control,
+    context,
+    projects,
 )
 
-# CORS Configuration
-# Allow local Next.js client development server (usually port 3000) and production domains
-origins = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "https://orion-ai.vercel.app", # Placeholder production URL
-    "*"
-]
+logger = logging.getLogger("orion.main")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info("Initializing Orion AI Core API (%s)...", settings.ENVIRONMENT)
+    init_db()
+    yield
+    logger.info("Shutting down Orion AI Core API.")
+
+
+app = FastAPI(
+    title="Orion AI API",
+    description="Production API Gateway for the Orion AI Software Development Platform",
+    version=settings.APP_VERSION,
+    lifespan=lifespan,
+)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
+    allow_origins=settings.ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Startup DB initialization
-@app.on_event("startup")
-def startup_event():
-    init_db()
 
 # Register Routers
 app.include_router(auth.router)
@@ -45,18 +63,42 @@ app.include_router(user.router)
 app.include_router(stripe.router)
 app.include_router(agents.router)
 app.include_router(workspace_control.router)
+app.include_router(context.router)
+app.include_router(projects.router)
+
 
 @app.get("/")
 def read_root():
-    """Healthcheck endpoint reporting backend operational parameters."""
+    db_ok = check_db_health()
     return {
-        "status": "online",
-        "system": "Orion AI Core API",
-        "version": "1.0.0",
-        "database": "connected"
+        "status": "online" if db_ok else "degraded",
+        "system": settings.APP_NAME,
+        "version": settings.APP_VERSION,
+        "database": "connected" if db_ok else "unreachable",
     }
+
+
+@app.get("/health")
+def health_check():
+    """Structured health endpoint probing DB, AI provider configuration, and sandbox readiness."""
+    db_ok = check_db_health()
+    ai_status = AIService.get_provider_status()
+    sandbox_status = SandboxService.get_status()
+    return {
+        "status": "healthy" if db_ok else "degraded",
+        "version": settings.APP_VERSION,
+        "environment": settings.ENVIRONMENT,
+        "database": {"connected": db_ok},
+        "ai_providers": ai_status,
+        "sandbox": {
+            "mode": sandbox_status["sandbox_mode"],
+            "execution_enabled": sandbox_status["execution_enabled"],
+            "docker_available": sandbox_status["docker_available"],
+        },
+        "billing": {"stripe_configured": settings.is_stripe_configured()},
+    }
+
 
 if __name__ == "__main__":
     import uvicorn
-    # Start the server locally on port 8000
     uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)

@@ -5,28 +5,46 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useAuth } from "../../context/AuthContext";
 import { useTheme } from "../../context/ThemeContext";
-import { 
-  LayoutDashboard, 
-  MessageSquare, 
-  Terminal, 
-  FileText, 
-  Settings, 
-  LogOut, 
-  Menu, 
-  X, 
-  ChevronLeft, 
-  ChevronRight, 
-  Moon, 
+import {
+  LayoutDashboard,
+  MessageSquare,
+  Code2,
+  FileText,
+  Settings,
+  LogOut,
+  Menu,
+  X,
+  ChevronLeft,
+  ChevronRight,
+  Moon,
   Sun,
-  User as UserIcon,
   Search,
-  Bell,
   Cpu,
   CheckSquare,
-  FolderGit2
+  FolderGit2,
+  PenTool,
+  BarChart3,
+  Zap,
+  ChevronDown,
+  Plus,
 } from "lucide-react";
-import { motion, AnimatePresence } from "framer-motion";
+import { OrionLogo } from "../../components/Logo";
 import OrionAssistant from "../../components/OrionAssistant";
+import { CommandPalette } from "../../components/CommandPalette";
+
+const NAV_ITEMS = [
+  { name: "Overview", href: "/dashboard", icon: LayoutDashboard },
+  { name: "AI Chat", href: "/dashboard/chat", icon: MessageSquare },
+  { name: "Coding IDE", href: "/dashboard/coding", icon: Code2 },
+  { name: "Multi-Agent", href: "/dashboard/agents", icon: Cpu },
+  { name: "Projects & Memory", href: "/dashboard/projects", icon: FolderGit2 },
+  { name: "Knowledge Files", href: "/dashboard/files", icon: FileText },
+  { name: "Documents", href: "/dashboard/workspace", icon: PenTool },
+  { name: "Agent Tasks", href: "/dashboard/tasks", icon: CheckSquare },
+  { name: "Analytics", href: "/dashboard/analytics", icon: BarChart3 },
+  { name: "Billing", href: "/dashboard/upgrade", icon: Zap },
+  { name: "Settings", href: "/dashboard/settings", icon: Settings },
+];
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const { user, loading, logout } = useAuth();
@@ -37,6 +55,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
 
   useEffect(() => {
     if (!loading && !user) {
@@ -44,316 +63,243 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     }
   }, [user, loading, router]);
 
+  useEffect(() => {
+    setMobileOpen(false);
+  }, [pathname]);
+
   if (loading) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center bg-[#0F0F0F] text-[#F5F5F5]">
-        <div className="w-10 h-10 rounded-xl bg-[#262626] border border-[#333333] flex items-center justify-center mb-4">
-          <span className="font-bold text-lg text-white">O</span>
+      <div className="min-h-screen flex flex-col items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+        <OrionLogo size="lg" />
+        <div className="flex items-center gap-2 mt-4 text-xs text-[var(--text-secondary)]">
+          <div className="w-3.5 h-3.5 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
+          <span>Loading workspace...</span>
         </div>
-        <p className="text-sm text-[#A3A3A3] font-medium">Loading ORION AI...</p>
       </div>
     );
   }
 
   if (!user) return null;
 
-  const mainNav = [
-    { name: "Dashboard", href: "/dashboard", icon: LayoutDashboard },
-    { name: "AI Chat", href: "/dashboard/chat", icon: MessageSquare },
-    { name: "Code Assistant", href: "/dashboard/coding", icon: Terminal },
-    { name: "Projects", href: "/dashboard/projects", icon: FolderGit2 },
-    { name: "Files", href: "/dashboard/files", icon: FileText },
-    { name: "Agents", href: "/dashboard/agents", icon: Cpu },
-    { name: "Tasks", href: "/dashboard/tasks", icon: CheckSquare },
-  ];
-
   return (
-    <div className="min-h-screen flex bg-[#0F0F0F] text-[#F5F5F5] font-sans select-none">
-      
-      {/* Sidebar - Desktop */}
-      <aside 
-        className={`hidden md:flex flex-col z-20 sticky top-0 h-screen border-r border-[#2A2A2A] bg-[#171717] transition-all duration-200 ${
-          sidebarCollapsed ? "w-16" : "w-64"
-        }`}
-      >
-        {/* Brand header */}
-        <div className="h-16 flex items-center justify-between px-4 border-b border-[#2A2A2A]">
-          <Link href="/dashboard" className="flex items-center gap-3 overflow-hidden shrink-0">
-            <div className="w-8 h-8 rounded-lg bg-[#262626] border border-[#333333] flex items-center justify-center">
-              <svg className="w-4.5 h-4.5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" />
-              </svg>
-            </div>
-            {!sidebarCollapsed && (
-              <span className="font-semibold text-sm tracking-tight text-[#F5F5F5]">ORION AI</span>
-            )}
-          </Link>
-          <button 
-            onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
-            className="text-[#A3A3A3] hover:text-white p-1.5 rounded hover:bg-[#262626] transition-colors"
+    <div className="min-h-screen flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {/* Top Bar */}
+      <header className="h-13 shrink-0 flex items-center justify-between px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] sticky top-0 z-30">
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => setMobileOpen(true)}
+            aria-label="Open navigation menu"
+            className="md:hidden p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            {sidebarCollapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+            <Menu className="w-5 h-5" />
+          </button>
+
+          <Link href="/dashboard" className="flex items-center">
+            <OrionLogo size="sm" />
+          </Link>
+        </div>
+
+        {/* Center Command Palette Trigger */}
+        <div className="hidden sm:flex flex-1 max-w-md mx-4">
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            className="w-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] hover:border-blue-500/60 rounded-lg px-3 py-1.5 flex items-center justify-between text-xs text-[var(--text-muted)] transition-colors"
+          >
+            <span className="flex items-center gap-2 truncate">
+              <Search className="w-3.5 h-3.5" />
+              <span>Search pages, tools, or commands...</span>
+            </span>
+            <kbd className="px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[10px] font-mono text-[var(--text-secondary)]">
+              Ctrl K
+            </kbd>
           </button>
         </div>
 
-        {/* Navigation links */}
-        <nav className="flex-1 py-5 px-3 space-y-1 overflow-y-auto">
-          {mainNav.map((item) => {
-            const Icon = item.icon;
-            const isActive = pathname === item.href || (item.href !== "/dashboard" && pathname.startsWith(item.href));
-            return (
-              <Link
-                key={item.name}
-                href={item.href}
-                className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
-                  isActive 
-                    ? "bg-[#262626] text-[#F5F5F5]" 
-                    : "text-[#A3A3A3] hover:bg-[#212121] hover:text-[#F5F5F5]"
-                }`}
-              >
-                <Icon className="w-[18px] h-[18px] shrink-0 stroke-[1.75]" />
-                {!sidebarCollapsed && <span>{item.name}</span>}
-              </Link>
-            );
-          })}
-
-          <div className="pt-4 pb-1">
-            <div className="border-t border-[#2A2A2A]" />
-          </div>
-
-          {/* Settings Nav Item */}
+        {/* Right Controls */}
+        <div className="flex items-center gap-2">
           <Link
-            href="/dashboard/settings"
-            className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
-              pathname.startsWith("/dashboard/settings")
-                ? "bg-[#262626] text-[#F5F5F5]" 
-                : "text-[#A3A3A3] hover:bg-[#212121] hover:text-[#F5F5F5]"
-            }`}
+            href="/dashboard/agents"
+            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium transition-colors"
           >
-            <Settings className="w-[18px] h-[18px] shrink-0 stroke-[1.75]" />
-            {!sidebarCollapsed && <span>Settings</span>}
+            <Plus className="w-3.5 h-3.5" />
+            <span>New Task</span>
           </Link>
-        </nav>
 
-        {/* User Profile Footer */}
-        <div className="p-4 border-t border-[#2A2A2A] flex items-center gap-3 bg-[#141414]">
-          <div className="w-9 h-9 rounded-full bg-[#262626] border border-[#333333] overflow-hidden shrink-0 flex items-center justify-center">
-            {user.avatar_url ? (
-              <img src={user.avatar_url} alt="Profile" className="w-full h-full object-cover" />
-            ) : (
-              <UserIcon className="w-4.5 h-4.5 text-[#A3A3A3]" />
+          <button
+            onClick={toggleTheme}
+            aria-label="Toggle color theme"
+            title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+            className="p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+          >
+            {theme === "dark" ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+
+          <div className="relative">
+            <button
+              onClick={() => setProfileOpen((v) => !v)}
+              className="flex items-center gap-2 pl-1.5 pr-2 py-1 rounded-lg hover:bg-[var(--bg-hover)] border border-transparent hover:border-[var(--border-subtle)] transition-colors"
+            >
+              <div className="w-6 h-6 rounded-full bg-blue-600 flex items-center justify-center text-xs font-semibold text-white overflow-hidden">
+                {user.avatar_url ? (
+                  <img src={user.avatar_url} alt={user.username} className="w-full h-full object-cover" />
+                ) : (
+                  user.username?.[0]?.toUpperCase() || "U"
+                )}
+              </div>
+              <span className="hidden md:inline text-xs font-medium text-[var(--text-primary)] max-w-[120px] truncate">
+                {user.username}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+            </button>
+
+            {profileOpen && (
+              <>
+                <div className="fixed inset-0 z-20" onClick={() => setProfileOpen(false)} />
+                <div className="absolute right-0 mt-1.5 w-56 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-xl py-1.5 z-30 text-xs">
+                  <div className="px-3.5 py-2 border-b border-[var(--border-subtle)]">
+                    <p className="font-semibold text-[var(--text-primary)] truncate">{user.username}</p>
+                    <p className="text-[var(--text-muted)] truncate">{user.email}</p>
+                    <span className="inline-block mt-1 px-2 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[10px] uppercase font-mono text-[var(--text-secondary)]">
+                      {user.tier} tier
+                    </span>
+                  </div>
+                  <Link
+                    href="/dashboard/settings"
+                    onClick={() => setProfileOpen(false)}
+                    className="flex items-center gap-2 px-3.5 py-2 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    <Settings className="w-3.5 h-3.5" />
+                    <span>Settings</span>
+                  </Link>
+                  <Link
+                    href="/dashboard/upgrade"
+                    onClick={() => setProfileOpen(false)}
+                    className="flex items-center gap-2 px-3.5 py-2 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    <Zap className="w-3.5 h-3.5" />
+                    <span>Subscription &amp; Billing</span>
+                  </Link>
+                  <button
+                    onClick={() => {
+                      setProfileOpen(false);
+                      logout();
+                    }}
+                    className="w-full flex items-center gap-2 px-3.5 py-2 text-rose-400 hover:bg-rose-500/10 text-left border-t border-[var(--border-subtle)] mt-1"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>Sign Out</span>
+                  </button>
+                </div>
+              </>
             )}
           </div>
-          {!sidebarCollapsed && (
-            <div className="flex-1 overflow-hidden text-left min-w-0">
-              <h4 className="text-sm font-medium text-[#F5F5F5] truncate leading-tight">
-                {user.username}
-              </h4>
-              <p className="text-xs text-[#737373] truncate leading-tight mt-0.5">{user.email}</p>
-            </div>
-          )}
-          {!sidebarCollapsed && (
-            <button 
-              onClick={logout}
-              className="text-[#737373] hover:text-[#F5F5F5] p-2 rounded hover:bg-[#262626] transition-colors"
-              title="Sign Out"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
-          )}
         </div>
-      </aside>
+      </header>
 
-      {/* Mobile Drawer Overlay */}
-      {mobileOpen && (
-        <div className="fixed inset-0 z-30 md:hidden bg-black/60 backdrop-blur-xs" onClick={() => setMobileOpen(false)} />
-      )}
+      <div className="flex-1 flex min-h-0">
+        {/* Desktop Sidebar */}
+        <aside
+          className={`hidden md:flex flex-col shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] transition-all duration-150 ${
+            sidebarCollapsed ? "w-16" : "w-56"
+          }`}
+        >
+          <nav className="flex-1 p-2.5 space-y-1 overflow-y-auto">
+            {NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const isActive =
+                item.href === "/dashboard"
+                  ? pathname === "/dashboard"
+                  : pathname?.startsWith(item.href);
 
-      {/* Mobile Sidebar */}
-      <AnimatePresence>
-        {mobileOpen && (
-          <motion.aside 
-            initial={{ x: "-100%" }}
-            animate={{ x: 0 }}
-            exit={{ x: "-100%" }}
-            transition={{ type: "spring", bounce: 0, duration: 0.3 }}
-            className="fixed top-0 bottom-0 left-0 z-40 w-64 md:hidden border-r border-[#2A2A2A] bg-[#171717] flex flex-col justify-between"
-          >
-            <div>
-              <div className="h-16 flex items-center justify-between px-4 border-b border-[#2A2A2A]">
-                <Link href="/dashboard" className="flex items-center gap-3">
-                  <div className="w-8 h-8 rounded-lg bg-[#262626] border border-[#333333] flex items-center justify-center">
-                    <svg className="w-4.5 h-4.5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" />
-                    </svg>
-                  </div>
-                  <span className="font-semibold text-sm text-[#F5F5F5]">ORION AI</span>
-                </Link>
-                <button 
-                  onClick={() => setMobileOpen(false)}
-                  className="text-[#A3A3A3] hover:text-white p-1.5 rounded hover:bg-[#262626]"
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  title={sidebarCollapsed ? item.name : undefined}
+                  className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+                    isActive
+                      ? "bg-blue-600/15 text-blue-400 border border-blue-500/25"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-transparent"
+                  }`}
                 >
-                  <X className="w-5 h-5" />
+                  <Icon className="w-4 h-4 shrink-0" />
+                  {!sidebarCollapsed && <span className="truncate">{item.name}</span>}
+                </Link>
+              );
+            })}
+          </nav>
+
+          <div className="p-2.5 border-t border-[var(--border-subtle)]">
+            <button
+              onClick={() => setSidebarCollapsed((c) => !c)}
+              aria-label="Toggle sidebar width"
+              className="w-full flex items-center justify-center gap-2 px-2.5 py-2 rounded-lg text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+            >
+              {sidebarCollapsed ? (
+                <ChevronRight className="w-4 h-4" />
+              ) : (
+                <>
+                  <ChevronLeft className="w-4 h-4" />
+                  <span>Collapse</span>
+                </>
+              )}
+            </button>
+          </div>
+        </aside>
+
+        {/* Mobile Drawer */}
+        {mobileOpen && (
+          <div className="fixed inset-0 z-50 md:hidden flex">
+            <div className="fixed inset-0 bg-black/60" onClick={() => setMobileOpen(false)} />
+            <div className="relative w-64 max-w-[80vw] bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] flex flex-col h-full z-10">
+              <div className="h-13 px-4 border-b border-[var(--border-subtle)] flex items-center justify-between">
+                <OrionLogo size="sm" />
+                <button
+                  onClick={() => setMobileOpen(false)}
+                  aria-label="Close navigation menu"
+                  className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <X className="w-4 h-4" />
                 </button>
               </div>
-
-              <nav className="py-5 px-3 space-y-1">
-                {mainNav.map((item) => {
+              <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
+                {NAV_ITEMS.map((item) => {
                   const Icon = item.icon;
-                  const isActive = pathname === item.href || (item.href !== "/dashboard" && pathname.startsWith(item.href));
+                  const isActive =
+                    item.href === "/dashboard"
+                      ? pathname === "/dashboard"
+                      : pathname?.startsWith(item.href);
+
                   return (
                     <Link
-                      key={item.name}
+                      key={item.href}
                       href={item.href}
-                      onClick={() => setMobileOpen(false)}
-                      className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
-                        isActive ? "bg-[#262626] text-[#F5F5F5]" : "text-[#A3A3A3] hover:bg-[#212121] hover:text-[#F5F5F5]"
+                      className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium ${
+                        isActive
+                          ? "bg-blue-600/15 text-blue-400 border border-blue-500/25"
+                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                       }`}
                     >
-                      <Icon className="w-[18px] h-[18px] shrink-0" />
+                      <Icon className="w-4 h-4 shrink-0" />
                       <span>{item.name}</span>
                     </Link>
                   );
                 })}
-
-                <div className="pt-3 pb-1 border-t border-[#2A2A2A] my-2" />
-
-                <Link
-                  href="/dashboard/settings"
-                  onClick={() => setMobileOpen(false)}
-                  className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
-                    pathname.startsWith("/dashboard/settings") ? "bg-[#262626] text-[#F5F5F5]" : "text-[#A3A3A3] hover:bg-[#212121] hover:text-[#F5F5F5]"
-                  }`}
-                >
-                  <Settings className="w-[18px] h-[18px] shrink-0" />
-                  <span>Settings</span>
-                </Link>
               </nav>
             </div>
-
-            <div className="p-4 border-t border-[#2A2A2A] flex items-center gap-3 bg-[#141414]">
-              <div className="w-9 h-9 rounded-full bg-[#262626] border border-[#333333] overflow-hidden flex items-center justify-center shrink-0">
-                {user.avatar_url ? (
-                  <img src={user.avatar_url} alt="Profile" className="w-full h-full object-cover" />
-                ) : (
-                  <UserIcon className="w-4.5 h-4.5 text-[#A3A3A3]" />
-                )}
-              </div>
-              <div className="flex-1 min-w-0 text-left">
-                <h4 className="text-sm font-medium text-[#F5F5F5] truncate">{user.username}</h4>
-                <p className="text-xs text-[#737373] truncate">{user.email}</p>
-              </div>
-              <button 
-                onClick={logout}
-                className="text-[#737373] hover:text-[#F5F5F5] p-2 rounded"
-              >
-                <LogOut className="w-4 h-4" />
-              </button>
-            </div>
-          </motion.aside>
+          </div>
         )}
-      </AnimatePresence>
 
-      {/* Main View Container */}
-      <div className="flex-1 flex flex-col min-w-0 z-10 relative">
-        {/* Top Header */}
-        <header className="h-16 shrink-0 flex items-center justify-between px-6 border-b border-[#2A2A2A] bg-[#171717] sticky top-0 z-10">
-          <div className="flex items-center gap-3 flex-1">
-            <button 
-              onClick={() => setMobileOpen(true)}
-              className="md:hidden text-[#A3A3A3] hover:text-white p-2 rounded-lg hover:bg-[#262626]"
-            >
-              <Menu className="w-5 h-5" />
-            </button>
-            
-            {/* Minimal Search Bar */}
-            <div className="hidden sm:flex items-center relative max-w-sm w-full">
-              <Search className="w-4 h-4 absolute left-3.5 text-[#737373]" />
-              <input 
-                type="text" 
-                placeholder="Search workspace files, tools, documentation..." 
-                className="w-full bg-[#0F0F0F] border border-[#2A2A2A] focus:border-[#404040] text-sm text-[#F5F5F5] placeholder-[#737373] rounded-lg py-2.5 pl-10 pr-4 outline-none transition-colors"
-              />
-            </div>
-          </div>
-
-          <div className="flex items-center gap-3">
-            <button className="text-[#A3A3A3] hover:text-white p-2 rounded-lg hover:bg-[#262626] transition-colors">
-              <Bell className="w-[18px] h-[18px]" />
-            </button>
-
-            <div className="h-5 w-[1px] bg-[#2A2A2A] hidden md:block" />
-
-            {/* Profile Dropdown */}
-            <div className="relative">
-              <button 
-                onClick={() => setProfileOpen(!profileOpen)}
-                className="w-9 h-9 rounded-full border border-[#333333] overflow-hidden flex items-center justify-center hover:border-[#555555] transition-colors"
-              >
-                {user.avatar_url ? (
-                  <img src={user.avatar_url} alt="Profile" className="w-full h-full object-cover" />
-                ) : (
-                  <UserIcon className="w-4.5 h-4.5 text-[#A3A3A3]" />
-                )}
-              </button>
-
-              <AnimatePresence>
-                {profileOpen && (
-                  <>
-                    <div className="fixed inset-0 z-10" onClick={() => setProfileOpen(false)} />
-                    <motion.div 
-                      initial={{ opacity: 0, y: 6 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: 6 }}
-                      transition={{ duration: 0.15 }}
-                      className="absolute right-0 mt-2 w-52 rounded-xl border border-[#2A2A2A] bg-[#1C1C1C] shadow-xl py-1.5 z-20 text-left text-sm"
-                    >
-                      <div className="px-4 py-2.5 border-b border-[#2A2A2A]">
-                        <p className="font-medium text-[#F5F5F5] truncate">{user.username}</p>
-                        <p className="text-xs text-[#737373] truncate mt-0.5">{user.email}</p>
-                      </div>
-                      <Link
-                        href="/dashboard/settings"
-                        onClick={() => setProfileOpen(false)}
-                        className="block px-4 py-2.5 text-[#A3A3A3] hover:text-[#F5F5F5] hover:bg-[#262626]"
-                      >
-                        Settings
-                      </Link>
-                      <button
-                        onClick={() => {
-                          toggleTheme();
-                          setProfileOpen(false);
-                        }}
-                        className="w-full text-left px-4 py-2.5 text-[#A3A3A3] hover:text-[#F5F5F5] hover:bg-[#262626] flex items-center justify-between"
-                      >
-                        <span>Toggle Theme</span>
-                        {theme === "light" ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
-                      </button>
-
-                      <button
-                        onClick={() => {
-                          setProfileOpen(false);
-                          logout();
-                        }}
-                        className="w-full text-left px-4 py-2.5 text-rose-400 hover:bg-[#262626] border-t border-[#2A2A2A] mt-1"
-                      >
-                        Sign Out
-                      </button>
-                    </motion.div>
-                  </>
-                )}
-              </AnimatePresence>
-            </div>
-          </div>
-        </header>
-
-        {/* Main Viewport Content */}
-        <main className="flex-1 overflow-y-auto p-8 relative z-0 bg-[#0F0F0F]">
-          {children}
-        </main>
+        {/* Main Workspace Content */}
+        <main className="flex-1 min-w-0 overflow-y-auto">{children}</main>
       </div>
 
-      {/* Floating Orion AI Assistant */}
+      <CommandPalette
+        isOpen={commandPaletteOpen}
+        onOpen={() => setCommandPaletteOpen(true)}
+        onClose={() => setCommandPaletteOpen(false)}
+      />
       <OrionAssistant />
     </div>
   );

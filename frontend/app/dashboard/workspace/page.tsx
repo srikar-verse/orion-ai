@@ -1,26 +1,22 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useEffect, useState, useRef, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import { api } from "../../../services/api";
-import { 
-  FileText, 
-  Mail, 
-  User, 
-  Lightbulb, 
-  BookOpen, 
-  Save, 
-  Copy, 
-  Trash2, 
-  Plus, 
-  PenTool, 
-  Sparkles, 
-  Check, 
-  FolderOpen,
-  Loader2
+import {
+  PenTool,
+  Save,
+  Trash2,
+  Plus,
+  Square,
+  Sparkles,
+  Download,
+  Eye,
+  Edit3,
+  Loader2,
 } from "lucide-react";
+import ReactMarkdown from "react-markdown";
 import toast from "react-hot-toast";
-import { motion, AnimatePresence } from "framer-motion";
 
 interface SavedDoc {
   id: number;
@@ -30,361 +26,352 @@ interface SavedDoc {
   created_at: string;
 }
 
-export default function WorkspacePage() {
+const TEMPLATES = [
+  { id: "note", label: "Notes" },
+  { id: "report", label: "Technical Report" },
+  { id: "email", label: "Email" },
+  { id: "idea", label: "Project Idea" },
+  { id: "resume", label: "Resume" },
+];
+
+function WorkspaceDocsInner() {
   const searchParams = useSearchParams();
-  const docIdParam = searchParams.get("id");
+  const initialId = searchParams.get("id");
 
-  const [activeTemplate, setActiveTemplate] = useState("report");
-  const [inputs, setInputs] = useState<Record<string, string>>({});
-  
-  // Editor state
-  const [editorTitle, setEditorTitle] = useState("Untitled Document");
-  const [editorContent, setEditorContent] = useState("");
+  const [docs, setDocs] = useState<SavedDoc[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [activeDocId, setActiveDocId] = useState<number | null>(null);
+
+  const [title, setTitle] = useState("Untitled Document");
+  const [docType, setDocType] = useState("note");
+  const [content, setContent] = useState("");
+  const [previewMode, setPreviewMode] = useState(false);
+
+  const [topic, setTopic] = useState("");
+  const [details, setDetails] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [activeSavedDocId, setActiveSavedDocId] = useState<number | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
 
-  // Saved docs list
-  const [savedDocs, setSavedDocs] = useState<SavedDoc[]>([]);
-  const [docsLoading, setDocsLoading] = useState(true);
+  const abortRef = useRef<AbortController | null>(null);
 
-  const templates = [
-    { type: "report", name: "Business Report", icon: FileText, desc: "Create structural corporate reviews", fields: [
-        { key: "topic", label: "Report Focus", placeholder: "e.g. Q3 Sales performance & growth factors" },
-        { key: "audience", label: "Target Audience", placeholder: "e.g. Board of directors, investors" },
-        { key: "keywords", label: "Core Keywords", placeholder: "e.g. revenue, sales funnel, conversion" }
-      ]
-    },
-    { type: "email", name: "Client Email", icon: Mail, desc: "Format professional letters", fields: [
-        { key: "title", label: "Email Subject Line", placeholder: "e.g. Project Milestone Update Notification" },
-        { key: "topic", label: "Core Announcement / Topic", placeholder: "e.g. Completed beta UI integration, testing feedback needed" },
-        { key: "audience", label: "Recipient Name / Team", placeholder: "e.g. Product Manager, client team" }
-      ]
-    },
-    { type: "resume", name: "Resume Draft", icon: User, desc: "Generate professional profile drafts", fields: [
-        { key: "name", label: "Candidate Full Name", placeholder: "e.g. Srikar" },
-        { key: "role", label: "Target Professional Title", placeholder: "e.g. Senior Software Engineer" },
-        { key: "skills", label: "Core Technical Skills", placeholder: "e.g. Python, Next.js, FastAPI, Docker" },
-        { key: "experience", label: "Years of Experience", placeholder: "e.g. 5 years" }
-      ]
-    },
-    { type: "idea", name: "Project Idea", icon: Lightbulb, desc: "Ideate system proposals", fields: [
-        { key: "title", label: "Project Title / Focus", placeholder: "e.g. Smart Telemetry Hub" },
-        { key: "topic", label: "Industry Sector / Problem", placeholder: "e.g. Multi-cloud cost tracking & cluster sizing predictions" },
-        { key: "audience", label: "End User Audience", placeholder: "e.g. DevOps engineers, finance departments" }
-      ]
-    },
-    { type: "note", name: "Technical Docs", icon: BookOpen, desc: "Compile module guides", fields: [
-        { key: "title", label: "Documentation Title", placeholder: "e.g. Setup guide for JWT endpoints" },
-        { key: "topic", label: "Module Specifications", placeholder: "e.g. FastAPI security module, OAuth2 password scopes" },
-        { key: "audience", label: "Developer Audience", placeholder: "e.g. Core backend engineering developers" }
-      ]
-    }
-  ];
-
-  useEffect(() => {
-    loadSavedDocs();
-  }, []);
-
-  useEffect(() => {
-    if (docIdParam && savedDocs.length > 0) {
-      const docId = parseInt(docIdParam);
-      const doc = savedDocs.find(d => d.id === docId);
-      if (doc) {
-        handleLoadDocument(doc);
-      }
-    }
-  }, [docIdParam, savedDocs]);
-
-  const loadSavedDocs = async () => {
+  const loadDocs = async () => {
+    setLoading(true);
     try {
-      const data = await api.get("/api/workspace/documents");
-      setSavedDocs(data);
-    } catch (err) {
-      toast.error("Failed to load saved templates");
+      const list = await api.get<SavedDoc[]>("/api/workspace/documents");
+      setDocs(list);
+      if (initialId) {
+        const found = list.find((d) => d.id === Number(initialId));
+        if (found) selectDoc(found);
+      }
+    } catch (err: any) {
+      toast.error(err.message || "Failed to load documents");
     } finally {
-      setDocsLoading(false);
+      setLoading(false);
     }
   };
 
-  const handleInputChange = (key: string, value: string) => {
-    setInputs({
-      ...inputs,
-      [key]: value
-    });
+  useEffect(() => {
+    loadDocs();
+  }, []);
+
+  const selectDoc = (doc: SavedDoc) => {
+    setActiveDocId(doc.id);
+    setTitle(doc.title);
+    setDocType(doc.type);
+    setContent(doc.content);
+  };
+
+  const handleNewDoc = () => {
+    setActiveDocId(null);
+    setTitle("Untitled Document");
+    setDocType("note");
+    setContent("");
+    setTopic("");
+    setDetails("");
   };
 
   const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const template = templates.find((t) => t.type === activeTemplate);
-    if (!template) return;
-
-    const missing = template.fields.find(f => !inputs[f.key]?.trim());
-    if (missing) {
-      toast.error(`Please specify '${missing.label}'`);
-      return;
-    }
+    if (!topic.trim() || isGenerating) return;
 
     setIsGenerating(true);
-    setEditorContent("");
-    setActiveSavedDocId(null);
-    
-    const computedTitle = inputs.title || inputs.topic || `${template.name} Draft`;
-    setEditorTitle(computedTitle);
-
-    try {
-      await api.streamSSE(
-        "/api/workspace/generate",
-        {
-          template_type: activeTemplate,
-          inputs
-        },
-        (chunk) => {
-          setEditorContent((prev) => prev + chunk);
-        },
-        () => {
-          setIsGenerating(false);
-          toast.success("Workspace compilation completed");
-        },
-        (error) => {
-          toast.error(error.message || "Failed to generate template text");
-          setIsGenerating(false);
-        }
-      );
-    } catch (err: any) {
-      toast.error(err.message || "Failed to establish template generator stream");
-      setIsGenerating(false);
+    if (!title || title === "Untitled Document") {
+      setTitle(topic.trim());
     }
+    setContent("");
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    let acc = "";
+    await api.streamSSE(
+      "/api/workspace/generate",
+      {
+        template_type: docType,
+        inputs: {
+          topic: topic.trim(),
+          details: details.trim(),
+        },
+      },
+      {
+        signal: controller.signal,
+        onChunk: (chunk) => {
+          acc += chunk;
+          setContent(acc);
+        },
+        onDone: () => {
+          setIsGenerating(false);
+          abortRef.current = null;
+        },
+        onError: (err) => {
+          setIsGenerating(false);
+          abortRef.current = null;
+          toast.error(err.message);
+        },
+      }
+    );
   };
 
-  const handleSaveDocument = async () => {
-    if (!editorContent.trim()) {
-      toast.error("No text content available to save");
+  const handleSave = async () => {
+    if (!title.trim()) {
+      toast.error("Please enter a document title.");
       return;
     }
-
+    setIsSaving(true);
     try {
-      const payload = {
-        title: editorTitle,
-        content: editorContent,
-        type: activeTemplate
-      };
-
-      if (activeSavedDocId) {
-        const updated = await api.put(`/api/workspace/documents/${activeSavedDocId}`, payload);
-        setSavedDocs(savedDocs.map(d => d.id === activeSavedDocId ? updated : d));
-        toast.success("Workspace document modified");
+      if (activeDocId) {
+        const updated = await api.put<SavedDoc>(`/api/workspace/documents/${activeDocId}`, {
+          title: title.trim(),
+          content,
+          type: docType,
+        });
+        setDocs((prev) => prev.map((d) => (d.id === activeDocId ? updated : d)));
+        toast.success("Document updated");
       } else {
-        const saved = await api.post("/api/workspace/documents", payload);
-        setSavedDocs([saved, ...savedDocs]);
-        setActiveSavedDocId(saved.id);
-        toast.success("Workspace document saved");
+        const created = await api.post<SavedDoc>("/api/workspace/documents", {
+          title: title.trim(),
+          content,
+          type: docType,
+        });
+        setDocs((prev) => [created, ...prev]);
+        setActiveDocId(created.id);
+        toast.success("Document saved");
       }
-    } catch (err) {
-      toast.error("Failed to save document");
+    } catch (err: any) {
+      toast.error(err.message || "Failed to save document");
+    } finally {
+      setIsSaving(false);
     }
   };
 
-  const handleDeleteDocument = async (id: number, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!confirm("Are you sure you want to delete this document?")) return;
-
+  const handleDelete = async (id: number) => {
+    if (!confirm("Delete this saved document?")) return;
     try {
       await api.delete(`/api/workspace/documents/${id}`);
-      setSavedDocs(savedDocs.filter(d => d.id !== id));
-      if (activeSavedDocId === id) {
-        setActiveSavedDocId(null);
-        setEditorTitle("Untitled Document");
-        setEditorContent("");
-      }
-      toast.success("Document deleted");
-    } catch (err) {
-      toast.error("Failed to delete document");
+      setDocs((prev) => prev.filter((d) => d.id !== id));
+      if (activeDocId === id) handleNewDoc();
+      toast.success("Deleted");
+    } catch (err: any) {
+      toast.error(err.message || "Delete failed");
     }
   };
 
-  const handleLoadDocument = (doc: SavedDoc) => {
-    setActiveSavedDocId(doc.id);
-    setEditorTitle(doc.title);
-    setEditorContent(doc.content);
-    setActiveTemplate(doc.type);
-    setInputs({
-      topic: doc.title,
-      title: doc.title
-    });
-    toast.success(`Loaded "${doc.title}"`);
+  const handleExportMd = () => {
+    const blob = new Blob([`# ${title}\n\n${content}`], { type: "text/markdown" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${title.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "document"}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
-
-  const copyText = () => {
-    navigator.clipboard.writeText(editorContent);
-    setCopied(true);
-    toast.success("Copied to clipboard");
-    setTimeout(() => setCopied(false), 2000);
-  };
-
-  const currentTemplate = templates.find((t) => t.type === activeTemplate) || templates[0];
 
   return (
-    <div className="space-y-6">
-      {/* Template tabs */}
-      <div className="glass-panel p-3 rounded-3xl flex flex-wrap gap-2">
-        {templates.map((t) => {
-          const TabIcon = t.icon;
-          const isActive = activeTemplate === t.type;
-          return (
-            <button
-              key={t.type}
-              onClick={() => {
-                setActiveTemplate(t.type);
-                setInputs({});
-                setActiveSavedDocId(null);
-              }}
-              className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-                isActive 
-                  ? "bg-violet-600 text-white shadow shadow-violet-500/20" 
-                  : "text-white/50 hover:bg-white/5"
-              }`}
-            >
-              <TabIcon className="w-4 h-4" />
-              <span>{t.name}</span>
-            </button>
-          );
-        })}
+    <div className="max-w-6xl mx-auto p-4 sm:p-6 space-y-5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[var(--border-subtle)]">
+        <div>
+          <h1 className="text-xl font-semibold text-[var(--text-primary)]">Workspace Documents</h1>
+          <p className="text-xs text-[var(--text-secondary)] mt-1">
+            Generate, edit, preview, and persist notes, reports, emails, ideas, and resumes.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={handleNewDoc}
+          className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium flex items-center gap-1.5 self-start sm:self-auto"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>New Document</span>
+        </button>
       </div>
 
-      {/* Inputs / Editor view split */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 h-[calc(100vh-14rem)]">
-        
-        {/* Left Side: Parameters Form */}
-        <div className="lg:col-span-4 glass-panel rounded-3xl p-5 flex flex-col h-full overflow-hidden">
-          <div className="px-1 border-b border-slate-100 dark:border-slate-800/40 pb-3 mb-4 shrink-0">
-            <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">{currentTemplate.name} Setup</h3>
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Saved Documents Sidebar */}
+        <div className="lg:col-span-4 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] overflow-hidden flex flex-col max-h-[600px]">
+          <div className="px-4 py-3 bg-[var(--bg-elevated)] border-b border-[var(--border-subtle)] text-xs font-semibold">
+            Saved Documents ({docs.length})
           </div>
-
-          <form onSubmit={handleGenerate} className="flex-1 flex flex-col justify-between overflow-y-auto">
-            <div className="space-y-4">
-              <p className="text-[10px] text-slate-400 leading-normal font-semibold">{currentTemplate.desc}</p>
-              
-              {currentTemplate.fields.map((field) => (
-                <div key={field.key} className="space-y-1.5">
-                  <label className="block text-[9px] font-bold text-slate-500 uppercase tracking-wide">
-                    {field.label}
-                  </label>
-                  <input
-                    type="text"
-                    value={inputs[field.key] || ""}
-                    onChange={(e) => handleInputChange(field.key, e.target.value)}
-                    className="w-full bg-[#0c091f] border border-white/5 focus:border-violet-500/40 focus:ring-1 focus:ring-violet-500/20 rounded-xl py-2 px-3 text-xs text-white placeholder-white/20 outline-none transition-all duration-300"
-                    placeholder={field.placeholder}
-                    required
-                  />
+          <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+            {loading ? (
+              <div className="py-8 text-center text-xs text-[var(--text-muted)]">Loading...</div>
+            ) : docs.length === 0 ? (
+              <div className="py-8 text-center text-xs text-[var(--text-muted)]">No saved documents yet.</div>
+            ) : (
+              docs.map((d) => (
+                <div
+                  key={d.id}
+                  onClick={() => selectDoc(d)}
+                  className={`p-3 rounded-lg cursor-pointer flex items-center justify-between gap-2 text-xs transition-colors ${
+                    activeDocId === d.id
+                      ? "bg-blue-600/15 border border-blue-500/30 text-[var(--text-primary)]"
+                      : "bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-transparent text-[var(--text-secondary)]"
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium truncate text-[var(--text-primary)]">{d.title}</div>
+                    <div className="text-[11px] text-[var(--text-muted)] mt-0.5 uppercase font-mono">
+                      {d.type} &bull; {new Date(d.created_at).toLocaleDateString()}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleDelete(d.id);
+                    }}
+                    className="p-1 rounded hover:bg-rose-500/15 text-[var(--text-muted)] hover:text-rose-400"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
                 </div>
-              ))}
-            </div>
-
-            <button
-              type="submit"
-              disabled={isGenerating}
-              className="w-full mt-4 bg-gradient-to-r from-violet-600 to-fuchsia-600 hover:from-violet-500 hover:to-fuchsia-500 text-white font-bold text-xs rounded-xl py-3 flex items-center justify-center gap-2 shadow-md active:scale-[0.98] disabled:opacity-50 shrink-0"
-            >
-              <Sparkles className="w-4 h-4 fill-white/20 animate-pulse" /> Stream Workspace Document
-            </button>
-          </form>
+              ))
+            )}
+          </div>
         </div>
 
-        {/* Right Side: Text Editor Area */}
-        <div className="lg:col-span-8 bg-[#130f2c] border border-white/5 rounded-3xl flex flex-col overflow-hidden h-full">
-          <div className="px-4 py-2.5 border-b border-white/5 bg-[#0f0b24] flex items-center justify-between">
-            <input
-              type="text"
-              value={editorTitle}
-              onChange={(e) => setEditorTitle(e.target.value)}
-              className="bg-transparent text-xs font-bold text-white outline-none border-b border-transparent focus:border-violet-500 w-64"
-            />
-            
-            <div className="flex items-center gap-1.5">
-              {editorContent && (
-                <>
-                  <button
-                    onClick={copyText}
-                    className="p-1.5 rounded-lg hover:bg-white/5 text-white/40 hover:text-white"
-                    title="Copy Document Text"
-                  >
-                    {copied ? <Check className="w-4.5 h-4.5 text-emerald-400" /> : <Copy className="w-4.5 h-4.5" />}
-                  </button>
-                  <button
-                    onClick={handleSaveDocument}
-                    className="p-1.5 rounded-lg hover:bg-white/5 text-white/40 hover:text-violet-400"
-                    title="Save File to Database"
-                  >
-                    <Save className="w-4.5 h-4.5" />
-                  </button>
-                </>
+        {/* Editor & AI Generator */}
+        <div className="lg:col-span-8 space-y-4">
+          <form
+            onSubmit={handleGenerate}
+            className="p-4 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-3"
+          >
+            <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+              <Sparkles className="w-4 h-4 text-blue-400" />
+              <span>AI Template Generator</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <select
+                value={docType}
+                onChange={(e) => setDocType(e.target.value)}
+                className="px-3 py-2 rounded-lg text-xs orion-input"
+              >
+                {TEMPLATES.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                placeholder="Topic / Goal..."
+                value={topic}
+                onChange={(e) => setTopic(e.target.value)}
+                className="sm:col-span-2 px-3 py-2 rounded-lg text-xs orion-input"
+              />
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <input
+                type="text"
+                placeholder="Optional key points, audience, or constraints..."
+                value={details}
+                onChange={(e) => setDetails(e.target.value)}
+                className="flex-1 px-3 py-2 rounded-lg text-xs orion-input"
+              />
+              {isGenerating ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    abortRef.current?.abort();
+                    setIsGenerating(false);
+                  }}
+                  className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium flex items-center gap-1.5"
+                >
+                  <Square className="w-3.5 h-3.5" />
+                  <span>Stop</span>
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!topic.trim()}
+                  className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium disabled:opacity-50"
+                >
+                  Generate Draft
+                </button>
               )}
             </div>
-          </div>
+          </form>
 
-          <textarea
-            value={editorContent}
-            onChange={(e) => setEditorContent(e.target.value)}
-            className="flex-1 w-full bg-slate-50/10 dark:bg-slate-950/20 p-6 font-mono text-xs text-slate-700 dark:text-slate-200 resize-none outline-none leading-relaxed overflow-y-auto"
-            placeholder="# System template compiler ready...\nSpecify parameters on the left and click Stream Workspace Document."
-          />
+          <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] overflow-hidden flex flex-col">
+            <div className="px-4 py-2.5 bg-[var(--bg-elevated)] border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2">
+              <input
+                type="text"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                className="bg-transparent text-sm font-semibold text-[var(--text-primary)] focus:outline-none min-w-[200px] flex-1"
+                placeholder="Document title..."
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPreviewMode((v) => !v)}
+                  className="px-2.5 py-1 rounded-md border border-[var(--border-subtle)] text-xs flex items-center gap-1 hover:bg-[var(--bg-hover)]"
+                >
+                  {previewMode ? <Edit3 className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  <span>{previewMode ? "Edit" : "Preview"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportMd}
+                  className="px-2.5 py-1 rounded-md border border-[var(--border-subtle)] text-xs flex items-center gap-1 hover:bg-[var(--bg-hover)]"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>.md</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSave}
+                  disabled={isSaving}
+                  className="px-3 py-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium flex items-center gap-1 disabled:opacity-50"
+                >
+                  {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                  <span>Save</span>
+                </button>
+              </div>
+            </div>
+
+            {previewMode ? (
+              <div className="p-5 min-h-[340px] max-h-[520px] overflow-y-auto text-sm orion-markdown">
+                {content ? <ReactMarkdown>{content}</ReactMarkdown> : <span className="text-[var(--text-muted)]">Nothing to preview.</span>}
+              </div>
+            ) : (
+              <textarea
+                rows={16}
+                value={content}
+                onChange={(e) => setContent(e.target.value)}
+                placeholder="Write or generate document content in Markdown..."
+                className="w-full p-4 bg-[var(--bg-canvas)] text-sm text-[var(--text-primary)] font-mono focus:outline-none resize-y"
+              />
+            )}
+          </div>
         </div>
       </div>
-
-      {/* Saved drafts section */}
-      <div className="glass-panel p-5 rounded-3xl">
-        <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-4 flex items-center gap-1.5">
-          <FolderOpen className="w-4.5 h-4.5 text-slate-400" /> Saved Workspace Files
-        </h3>
-
-        {docsLoading ? (
-          <div className="space-y-2">
-            {[1, 2].map((i) => (
-              <div key={i} className="h-10 bg-slate-200 dark:bg-slate-800 rounded animate-pulse" />
-            ))}
-          </div>
-        ) : savedDocs.length === 0 ? (
-          <div className="text-center py-6 border border-dashed border-slate-200/50 dark:border-slate-800/80 rounded-2xl">
-            <p className="text-xs text-slate-500 font-semibold">No saved documents detected. Click Save inside editor to archive templates.</p>
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-slate-100 dark:border-slate-800/40 text-[9px] font-bold text-slate-400 uppercase">
-                  <th className="py-2.5">Document Title</th>
-                  <th className="py-2.5">Template Class</th>
-                  <th className="py-2.5">Saved Date</th>
-                  <th className="py-2.5 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/40 text-xs">
-                {savedDocs.map((doc) => (
-                  <tr 
-                    key={doc.id}
-                    onClick={() => handleLoadDocument(doc)}
-                    className="hover:bg-slate-50/50 dark:hover:bg-slate-800/20 cursor-pointer transition-colors"
-                  >
-                    <td className="py-3 font-bold text-slate-800 dark:text-slate-200">{doc.title}</td>
-                    <td className="py-3 capitalize text-slate-500 dark:text-slate-400">{doc.type}</td>
-                    <td className="py-3 text-slate-400">{new Date(doc.created_at).toLocaleDateString()}</td>
-                    <td className="py-3 text-right">
-                      <button
-                        onClick={(e) => handleDeleteDocument(doc.id, e)}
-                        className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-red-500"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
     </div>
+  );
+}
+
+export default function WorkspacePage() {
+  return (
+    <Suspense fallback={<div className="p-8 text-xs text-[var(--text-muted)]">Loading documents...</div>}>
+      <WorkspaceDocsInner />
+    </Suspense>
   );
 }

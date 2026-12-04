@@ -25,10 +25,13 @@ htmlcov/
 *.db
 
 # Next.js build output
-/.next/
+.next/
+*.tsbuildinfo
 /out/
 build/
 dist/
+backend/workspaces/
+.orion_backups/
 
 # Logs
 logs/

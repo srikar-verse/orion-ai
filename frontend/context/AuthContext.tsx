@@ -29,6 +29,7 @@ interface AuthContextType {
   register: (email: string, username: string, password: string) => Promise<void>;
   logout: () => void;
   googleLogin: (credential: string) => Promise<void>;
+  refreshUser: () => Promise<void>;
   updateProfileState: (username: string, avatarUrl?: string | null) => void;
   upgradeToProState: () => void;
   fetchUsage: () => Promise<UserUsage>;
@@ -41,71 +42,53 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState<boolean>(true);
   const router = useRouter();
 
-  // Validate existing session on mount
-  useEffect(() => {
-    async function loadUser() {
-      const token = localStorage.getItem("orion_token");
-      if (!token) {
-        setLoading(false);
-        return;
-      }
-      try {
-        const userData = await api.get("/api/user/me");
-        setUser(userData);
-      } catch (err) {
-        console.error("Token verification failed, logging out", err);
-        localStorage.removeItem("orion_token");
-        setUser(null);
-      } finally {
-        setLoading(false);
-      }
+  const refreshUser = async () => {
+    const token = typeof window !== "undefined" ? localStorage.getItem("orion_token") : null;
+    if (!token) {
+      setUser(null);
+      setLoading(false);
+      return;
     }
-    loadUser();
+    try {
+      const userData = await api.get<User>("/api/user/me");
+      setUser(userData);
+    } catch {
+      localStorage.removeItem("orion_token");
+      setUser(null);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    refreshUser();
+    const onUnauth = () => {
+      setUser(null);
+      router.push("/auth/login");
+    };
+    window.addEventListener("orion:unauthorized", onUnauth);
+    return () => window.removeEventListener("orion:unauthorized", onUnauth);
   }, []);
 
   const login = async (email: string, password: string) => {
-    setLoading(true);
-    try {
-      const response = await api.post("/api/auth/login", { email, password });
-      localStorage.setItem("orion_token", response.access_token);
-      setUser(response.user);
-      router.push("/dashboard");
-    } catch (err) {
-      setLoading(false);
-      throw err;
-    } finally {
-      setLoading(false);
-    }
+    const response = await api.post("/api/auth/login", { email, password });
+    localStorage.setItem("orion_token", response.access_token);
+    setUser(response.user);
+    router.push("/dashboard");
   };
 
   const register = async (email: string, username: string, password: string) => {
-    setLoading(true);
-    try {
-      const response = await api.post("/api/auth/register", { email, username, password });
-      localStorage.setItem("orion_token", response.access_token);
-      setUser(response.user);
-      router.push("/dashboard");
-    } catch (err) {
-      setLoading(false);
-      throw err;
-    } finally {
-      setLoading(false);
-    }
+    const response = await api.post("/api/auth/register", { email, username, password });
+    localStorage.setItem("orion_token", response.access_token);
+    setUser(response.user);
+    router.push("/dashboard");
   };
 
   const googleLogin = async (credential: string) => {
-    setLoading(true);
-    try {
-      const response = await api.post("/api/auth/google", { credential });
-      localStorage.setItem("orion_token", response.access_token);
-      setUser(response.user);
-      router.push("/dashboard");
-    } catch (err) {
-      setLoading(false);
-      throw err;
-    } finally {
-      setLoading(false);
-    }
+    const response = await api.post("/api/auth/google", { credential });
+    localStorage.setItem("orion_token", response.access_token);
+    setUser(response.user);
+    router.push("/dashboard");
   };
 
   const logout = () => {
@@ -126,15 +109,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const upgradeToProState = () => {
     if (user) {
-      setUser({
-        ...user,
-        tier: "pro",
-      });
+      setUser({ ...user, tier: "pro" });
     }
   };
 
   const fetchUsage = async (): Promise<UserUsage> => {
-    return api.get("/api/user/usage");
+    return api.get<UserUsage>("/api/user/usage");
   };
 
   return (
@@ -147,6 +127,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         register,
         logout,
         googleLogin,
+        refreshUser,
         updateProfileState,
         upgradeToProState,
         fetchUsage,

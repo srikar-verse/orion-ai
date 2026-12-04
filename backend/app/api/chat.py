@@ -1,46 +1,51 @@
+import asyncio
+import datetime
+import json
+import logging
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
-from app.core.database import get_db
+from app.core.database import SessionLocal, get_db
 from app.core.security import get_current_user
-from app.models.models import User, ChatSession, ChatMessage
-from app.schemas.schemas import ChatSessionCreate, ChatSessionResponse, ChatMessageCreate, ChatMessageResponse
-from app.services.usage_service import UsageService
+from app.models.models import User, ChatSession, ChatMessage, Document
+from app.schemas.schemas import (
+    ChatSessionCreate,
+    ChatSessionResponse,
+    ChatMessageCreate,
+    ChatMessageResponse,
+)
 from app.services.ai_service import AIService
-import json
+from app.services.context_service import ContextManager
+from app.services.usage_service import UsageService
 
+logger = logging.getLogger("orion.chat")
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Floating Assistant Bot — Stateless single-turn SSE endpoint
-# ─────────────────────────────────────────────────────────────────────────────
 
 @router.post("/assistant/stream")
 async def stream_assistant_response(
     payload: dict,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    """
-    Lightweight stateless SSE endpoint for the floating Orion Assistant widget.
-    No session history — fast single-turn response.
-    Provider chain: Gemini → OpenAI → Local Engine.
-    
-    Payload:
-        message       (str)  – User's message
-        context_page  (str)  – Current page path e.g. '/dashboard/coding'
-        context_hints (dict) – Additional hints (tier, etc.)
-    """
-    message = payload.get("message", "").strip()
+    message = (payload.get("message") or "").strip()
     if not message:
         raise HTTPException(status_code=400, detail="Message is required")
 
-    context_page  = payload.get("context_page")
-    context_hints = payload.get("context_hints", {})
+    if not UsageService.can_chat(db, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Daily chat quota limit exceeded. Upgrade to Orion Pro for unlimited chats.",
+        )
 
-    # Inject the user's tier into context hints
+    context_page = payload.get("context_page")
+    context_hints = payload.get("context_hints", {})
     context_hints["tier"] = current_user.tier
+    project_id = payload.get("project_id")
+    memory_block = ContextManager.build_context_prompt_block(db, current_user.id, project_id=project_id, query=message)
+
+    UsageService.increment_chat(db, current_user.id)
 
     async def event_generator():
         try:
@@ -49,10 +54,12 @@ async def stream_assistant_response(
                 context_page=context_page,
                 context_hints=context_hints,
                 user_tier=current_user.tier,
+                memory_context=memory_block,
             ):
                 yield chunk
-        except Exception as e:
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+        except Exception as exc:
+            logger.warning("Assistant stream error: %s", exc)
+            yield f"data: {json.dumps({'error': str(exc)})}\n\n"
             yield "data: [DONE]\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
@@ -60,177 +67,284 @@ async def stream_assistant_response(
 
 @router.get("/sessions", response_model=List[ChatSessionResponse])
 def get_sessions(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """Fetch all conversations for the user, ordered by latest updates."""
-    return db.query(ChatSession)\
-             .filter(ChatSession.user_id == current_user.id)\
-             .order_by(ChatSession.updated_at.desc())\
-             .all()
+    return (
+        db.query(ChatSession)
+        .filter(ChatSession.user_id == current_user.id)
+        .order_by(ChatSession.updated_at.desc())
+        .all()
+    )
+
 
 @router.post("/sessions", response_model=ChatSessionResponse)
-def create_session(session_data: ChatSessionCreate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """Create a new chat session thread."""
+def create_session(
+    session_data: ChatSessionCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     session = ChatSession(
         user_id=current_user.id,
-        title=session_data.title
+        project_id=session_data.project_id,
+        title=session_data.title.strip(),
     )
     db.add(session)
     db.commit()
     db.refresh(session)
     return session
 
+
 @router.put("/sessions/{session_id}", response_model=ChatSessionResponse)
-def rename_session(session_id: int, session_data: ChatSessionCreate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """Rename an existing conversation thread."""
-    session = db.query(ChatSession).filter(ChatSession.id == session_id, ChatSession.user_id == current_user.id).first()
+def rename_session(
+    session_id: int,
+    session_data: ChatSessionCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    session = (
+        db.query(ChatSession)
+        .filter(ChatSession.id == session_id, ChatSession.user_id == current_user.id)
+        .first()
+    )
     if not session:
         raise HTTPException(status_code=404, detail="Chat session not found")
-    session.title = session_data.title
+    session.title = session_data.title.strip()
+    if session_data.project_id is not None:
+        session.project_id = session_data.project_id
+    session.updated_at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     db.commit()
     db.refresh(session)
     return session
 
+
 @router.delete("/sessions/{session_id}")
-def delete_session(session_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """Delete a conversation thread."""
-    session = db.query(ChatSession).filter(ChatSession.id == session_id, ChatSession.user_id == current_user.id).first()
+def delete_session(
+    session_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    session = (
+        db.query(ChatSession)
+        .filter(ChatSession.id == session_id, ChatSession.user_id == current_user.id)
+        .first()
+    )
     if not session:
         raise HTTPException(status_code=404, detail="Chat session not found")
     db.delete(session)
     db.commit()
     return {"status": "success", "message": "Chat session deleted"}
 
+
 @router.get("/sessions/{session_id}/messages", response_model=List[ChatMessageResponse])
-def get_messages(session_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """Fetch all messages inside a specific conversation thread."""
-    session = db.query(ChatSession).filter(ChatSession.id == session_id, ChatSession.user_id == current_user.id).first()
+def get_messages(
+    session_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    session = (
+        db.query(ChatSession)
+        .filter(ChatSession.id == session_id, ChatSession.user_id == current_user.id)
+        .first()
+    )
     if not session:
         raise HTTPException(status_code=404, detail="Chat session not found")
-    return db.query(ChatMessage)\
-             .filter(ChatMessage.session_id == session_id)\
-             .order_by(ChatMessage.created_at.asc())\
-             .all()
+    return (
+        db.query(ChatMessage)
+        .filter(ChatMessage.session_id == session_id)
+        .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+        .all()
+    )
+
+
+def _persist_assistant_message(
+    session_id: int,
+    full_reply: str,
+    provider: Optional[str] = None,
+    verification_notes: Optional[str] = None,
+) -> None:
+    if not full_reply:
+        return
+    db_sess = SessionLocal()
+    try:
+        db_sess.add(
+            ChatMessage(
+                session_id=session_id,
+                role="assistant",
+                content=full_reply,
+                provider=provider,
+                verification_notes=verification_notes,
+            )
+        )
+        sess = db_sess.query(ChatSession).filter(ChatSession.id == session_id).first()
+        if sess:
+            sess.updated_at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        db_sess.commit()
+    finally:
+        db_sess.close()
+
 
 @router.post("/sessions/{session_id}/stream")
 async def stream_chat_response(
     session_id: int,
     payload: ChatMessageCreate,
     doc_id: Optional[int] = Query(None),
+    retry: bool = Query(False),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    """Securely stream AI assistant message response via Server-Sent Events (SSE). Checks daily chat limits first."""
-    # Verify session ownership
-    session = db.query(ChatSession).filter(ChatSession.id == session_id, ChatSession.user_id == current_user.id).first()
+    session = (
+        db.query(ChatSession)
+        .filter(ChatSession.id == session_id, ChatSession.user_id == current_user.id)
+        .first()
+    )
     if not session:
         raise HTTPException(status_code=404, detail="Chat session not found")
 
-    # Limit check
     if not UsageService.can_chat(db, current_user):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Daily chat quota limit exceeded. Upgrade to Orion Pro for unlimited chats."
+            detail="Daily chat quota limit exceeded. Upgrade to Orion Pro for unlimited chats.",
         )
 
-    # Save User message to database
-    user_msg = ChatMessage(
-        session_id=session_id,
-        role="user",
-        content=payload.content
-    )
-    db.add(user_msg)
-    db.commit()
+    if retry:
+        # Remove the last assistant message if retrying, without duplicating the user prompt
+        last_msg = (
+            db.query(ChatMessage)
+            .filter(ChatMessage.session_id == session_id)
+            .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+            .first()
+        )
+        if last_msg and last_msg.role == "assistant":
+            db.delete(last_msg)
+            db.commit()
+    else:
+        user_msg = ChatMessage(
+            session_id=session_id,
+            role="user",
+            content=payload.content,
+        )
+        db.add(user_msg)
+        # Auto-name generic default threads from first message
+        if session.title.startswith("Thread #") or session.title == "New Conversation":
+            session.title = payload.content.strip().splitlines()[0][:55]
+        session.updated_at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        db.commit()
 
-    # Dynamic document context retrieval
     doc_context = None
     if doc_id:
-        from app.models.models import Document
         doc = db.query(Document).filter(Document.id == doc_id, Document.user_id == current_user.id).first()
         if doc and doc.extracted_text:
             doc_context = doc.extracted_text
 
-    # Fetch dialogue history context
-    history_messages = db.query(ChatMessage)\
-                         .filter(ChatMessage.session_id == session_id)\
-                         .order_by(ChatMessage.created_at.asc())\
-                         .all()
-    history = [{"role": msg.role, "content": msg.content} for msg in history_messages[:-1]] # exclude current user message
+    proj_id = payload.project_id if payload.project_id is not None else session.project_id
+    memory_context = (
+        ContextManager.build_context_prompt_block(db, current_user.id, project_id=proj_id, query=payload.content)
+        if payload.use_memory
+        else ""
+    )
 
-    # Increment counter
+    history_messages = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.session_id == session_id)
+        .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+        .all()
+    )
+    if history_messages and history_messages[-1].role == "user":
+        history = [{"role": m.role, "content": m.content} for m in history_messages[:-1]]
+    else:
+        history = [{"role": m.role, "content": m.content} for m in history_messages]
+
     UsageService.increment_chat(db, current_user.id)
+    user_tier = current_user.tier
 
     async def event_generator():
-        assistant_content = []
+        assistant_content: List[str] = []
+        provider_used: Optional[str] = None
+        verification_notes: Optional[str] = None
+        saved = False
         try:
-            async for chunk in AIService.stream_chat(history, payload.content, doc_context):
+            async for chunk in AIService.stream_chat(
+                messages=history,
+                user_prompt=payload.content,
+                document_context=doc_context,
+                memory_context=memory_context,
+                user_tier=user_tier,
+                double_verify=payload.double_verify,
+            ):
                 if chunk.startswith("data: "):
                     body = chunk[6:].strip()
-                    if body == "[DONE]":
-                        break
-                    try:
-                        data_dict = json.loads(body)
-                        content_piece = data_dict.get("content", "")
-                        assistant_content.append(content_piece)
-                    except Exception:
-                        pass
+                    if body != "[DONE]":
+                        try:
+                            data_dict = json.loads(body)
+                            if "content" in data_dict:
+                                assistant_content.append(data_dict["content"])
+                            if "provider" in data_dict:
+                                provider_used = data_dict["provider"]
+                            if "verification" in data_dict:
+                                ver = data_dict["verification"] or {}
+                                verification_notes = json.dumps(ver)
+                        except Exception:
+                            pass
                 yield chunk
-            
-            # Save Assistant complete answer to DB on successful completion
-            full_reply = "".join(assistant_content)
-            if full_reply:
-                # Need a separate session or local handle because yielding spans async requests
-                db_session = SessionLocal()
-                try:
-                    assistant_msg = ChatMessage(
-                        session_id=session_id,
-                        role="assistant",
-                        content=full_reply
-                    )
-                    db_session.add(assistant_msg)
-                    # Update session modified timestamp
-                    sess = db_session.query(ChatSession).filter(ChatSession.id == session_id).first()
-                    if sess:
-                        # Triggers database update
-                        sess.title = sess.title 
-                    db_session.commit()
-                finally:
-                    db_session.close()
-                    
-            yield "data: [DONE]\n\n"
-        except Exception as e:
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
-            yield "data: [DONE]\n\n"
 
-    # Require local import since SessionLocal creates the session
-    from app.core.database import SessionLocal
+            full_reply = "".join(assistant_content)
+            _persist_assistant_message(session_id, full_reply, provider_used, verification_notes)
+            saved = True
+        except asyncio.CancelledError:
+            partial = "".join(assistant_content).strip()
+            if partial and not saved:
+                _persist_assistant_message(session_id, partial + "\n\n*[Generation stopped]*", provider_used, None)
+            raise
+        except Exception as exc:
+            logger.exception("Chat streaming error: %s", exc)
+            partial = "".join(assistant_content).strip()
+            if partial and not saved:
+                _persist_assistant_message(session_id, partial, provider_used, None)
+            yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+            yield "data: [DONE]\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
+
 
 @router.post("/code/stream")
 async def stream_coding_response(
     payload: dict,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    """Streams coding suggestions (Explain, Refactor, Optimize, Generate, Debug)."""
     language = payload.get("language", "Python")
     action = payload.get("action", "Explain")
-    code = payload.get("code", "")
+    code = (payload.get("code") or "").strip()
+    target_language = payload.get("target_language")
+    instructions = payload.get("instructions")
+    double_verify = bool(payload.get("double_verify", False))
+    project_id = payload.get("project_id")
 
     if not code:
-        raise HTTPException(status_code=400, detail="Code content is required")
+        raise HTTPException(status_code=400, detail="Code or specification content is required")
 
-    # Limit check
     if not UsageService.can_chat(db, current_user):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Daily chat quota limit exceeded. Upgrade to Orion Pro for unlimited operations."
+            detail="Daily chat quota limit exceeded. Upgrade to Orion Pro for unlimited operations.",
         )
 
-    # Increment counter
+    memory_context = ContextManager.build_context_prompt_block(db, current_user.id, project_id=project_id, query=code[:300])
     UsageService.increment_chat(db, current_user.id)
 
     async def code_generator():
-        async for chunk in AIService.stream_code_action(language, action, code):
-            yield chunk
+        try:
+            async for chunk in AIService.stream_code_action(
+                language=language,
+                action=action,
+                code=code,
+                target_language=target_language,
+                instructions=instructions,
+                double_verify=double_verify,
+                memory_context=memory_context,
+            ):
+                yield chunk
+        except Exception as exc:
+            logger.exception("Code stream error: %s", exc)
+            yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+            yield "data: [DONE]\n\n"
 
     return StreamingResponse(code_generator(), media_type="text/event-stream")

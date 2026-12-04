@@ -1,25 +1,24 @@
-FROM python:3.10-slim
+FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     libpq-dev \
+    curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install python dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy source code
 COPY main.py .
 COPY app/ app/
 
-# Expose API gateway port
+RUN mkdir -p /app/workspaces
+
 EXPOSE 8000
 
-# Set Python path to ensure module imports resolve
 ENV PYTHONPATH=/app
+ENV ORION_WORKSPACES_ROOT=/app/workspaces
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]
