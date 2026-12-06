@@ -108,29 +108,36 @@ class AIService:
                 gemini = cls.get_gemini_client()
                 if not gemini:
                     continue
-                try:
-                    from google import genai
-                    loop = asyncio.get_running_loop()
-                    full_prompt = f"{system_prompt}\n\n{prompt}"
+                from google import genai
+                loop = asyncio.get_running_loop()
+                full_prompt = f"{system_prompt}\n\n{prompt}"
+                gemini_models = list(dict.fromkeys([
+                    settings.GEMINI_MODEL,
+                    settings.GEMINI_SECONDARY_MODEL,
+                    "gemini-3.7-flash",
+                    "gemini-3.8-flash",
+                    "gemini-3.5-flash",
+                ]))
+                for g_model in gemini_models:
+                    try:
+                        def _call_gemini(m=g_model):
+                            resp = gemini.models.generate_content(
+                                model=m,
+                                contents=full_prompt,
+                                config=genai.types.GenerateContentConfig(temperature=temperature),
+                            )
+                            return resp.text
 
-                    def _call_gemini():
-                        resp = gemini.models.generate_content(
-                            model=settings.GEMINI_MODEL,
-                            contents=full_prompt,
-                            config=genai.types.GenerateContentConfig(temperature=temperature),
+                        text = await asyncio.wait_for(
+                            loop.run_in_executor(None, _call_gemini),
+                            timeout=timeout_seconds,
                         )
-                        return resp.text
-
-                    text = await asyncio.wait_for(
-                        loop.run_in_executor(None, _call_gemini),
-                        timeout=timeout_seconds,
-                    )
-                    if text:
-                        return text.strip(), "gemini", None
-                except Exception as exc:
-                    msg = f"Gemini error: {exc}"
-                    logger.warning(msg)
-                    errors.append(msg)
+                        if text:
+                            return text.strip(), f"gemini:{g_model}", None
+                    except Exception as exc:
+                        msg = f"Gemini ({g_model}) error: {exc}"
+                        logger.warning(msg)
+                        errors.append(msg)
 
             elif prov == "openai":
                 openai_client = cls.get_openai_client()
@@ -283,37 +290,45 @@ class AIService:
         """Yields (chunk_text, provider_name) tuples using configured providers."""
         gemini = cls.get_gemini_client()
         if gemini:
-            try:
-                from google import genai
-                history_text = ""
-                if history:
-                    history_text = "Prior Conversation:\n" + "\n".join(
-                        f"{m['role'].capitalize()}: {m['content'][:1500]}" for m in history[-8:]
-                    ) + "\n\n"
-                full_prompt = f"{system}\n\n{history_text}User: {user_prompt}"
-                loop = asyncio.get_running_loop()
-                stream = await asyncio.wait_for(
-                    loop.run_in_executor(
-                        None,
-                        lambda: gemini.models.generate_content_stream(
-                            model=settings.GEMINI_MODEL,
-                            contents=full_prompt,
-                            config=genai.types.GenerateContentConfig(temperature=temperature),
+            from google import genai
+            history_text = ""
+            if history:
+                history_text = "Prior Conversation:\n" + "\n".join(
+                    f"{m['role'].capitalize()}: {m['content'][:1500]}" for m in history[-8:]
+                ) + "\n\n"
+            full_prompt = f"{system}\n\n{history_text}User: {user_prompt}"
+            loop = asyncio.get_running_loop()
+            gemini_models = list(dict.fromkeys([
+                settings.GEMINI_MODEL,
+                settings.GEMINI_SECONDARY_MODEL,
+                "gemini-3.7-flash",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash",
+            ]))
+            for g_model in gemini_models:
+                try:
+                    stream = await asyncio.wait_for(
+                        loop.run_in_executor(
+                            None,
+                            lambda m=g_model: gemini.models.generate_content_stream(
+                                model=m,
+                                contents=full_prompt,
+                                config=genai.types.GenerateContentConfig(temperature=temperature),
+                            ),
                         ),
-                    ),
-                    timeout=30.0,
-                )
-                yielded = False
-                for chunk in stream:
-                    text = getattr(chunk, "text", None)
-                    if text:
-                        yielded = True
-                        yield text, "gemini"
-                        await asyncio.sleep(0.005)
-                if yielded:
-                    return
-            except Exception as exc:
-                logger.warning("Gemini stream error, falling back: %s", exc)
+                        timeout=30.0,
+                    )
+                    yielded = False
+                    for chunk in stream:
+                        text = getattr(chunk, "text", None)
+                        if text:
+                            yielded = True
+                            yield text, "gemini"
+                            await asyncio.sleep(0.005)
+                    if yielded:
+                        return
+                except Exception as exc:
+                    logger.warning("Gemini (%s) stream error, trying fallback: %s", g_model, exc)
 
         openai_client = cls.get_openai_client()
         if openai_client:
@@ -500,4 +515,51 @@ class AIService:
         )
         async for text, provider in cls._stream_prompt(system, user_msg, temperature=0.35):
             yield f"data: {json.dumps({'content': text, 'provider': provider})}\n\n"
+        yield "data: [DONE]\n\n"
+
+    @classmethod
+    async def stream_ide_chat(
+        cls,
+        message: str,
+        ide_context_block: str,
+        ide_meta: Dict,
+        history: Optional[List[Dict[str, str]]] = None,
+        memory_context: Optional[str] = None,
+        double_verify: bool = False,
+    ) -> AsyncGenerator[str, None]:
+        """Context-aware IDE coding assistant stream connected to live editor, selection, compiler errors, and workspace files."""
+        yield f"data: {json.dumps({'ide_context': ide_meta})}\n\n"
+
+        system = (
+            "You are Orion AI Coding Assistant embedded directly inside the Orion IDE.\n"
+            "Rules you MUST follow:\n"
+            "1. Use ONLY the real code, line numbers, project structure, and compiler/runtime diagnostics provided below. "
+            "If a requested line number is out of range, state the actual line count of the file clearly.\n"
+            "2. If SELECTED CODE is present and the user asks about 'this line', 'this block', or 'selected code', explain that exact selection accurately.\n"
+            "3. When generating new files or modifying existing files, precede each fenced code block with `**File: `path/to/file.ext`**` "
+            "and use proper language tags (e.g., ```python, ```c, ```cpp, ```java, ```html, ```css, ```javascript, ```typescript).\n"
+            "4. For multi-file requests (e.g., updating HTML + CSS + JS together, or creating CSS linked to existing HTML), examine the existing project files provided and produce compatible edits for each affected file.\n"
+            "5. Never fabricate compilation output, execution passes, or filesystem edits. Changes are only applied after user review/approval.\n"
+            "6. Separate explanation clearly from code blocks.\n"
+        )
+        if memory_context:
+            system += f"\n\n{memory_context[:2000]}"
+
+        user_prompt = f"{ide_context_block}\n\n=== DEVELOPER REQUEST ===\n{message}"
+
+        collected: List[str] = []
+        provider_used = "unavailable"
+        async for text, provider in cls._stream_prompt(system, user_prompt, history=history, temperature=0.15):
+            provider_used = provider
+            collected.append(text)
+            yield f"data: {json.dumps({'content': text, 'provider': provider})}\n\n"
+
+        if double_verify and collected and provider_used in ("gemini", "openai"):
+            ver = await cls.verify_with_second_engine(
+                user_prompt=message,
+                primary_response="".join(collected),
+                primary_provider=provider_used,
+            )
+            yield f"data: {json.dumps({'verification': ver})}\n\n"
+
         yield "data: [DONE]\n\n"

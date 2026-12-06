@@ -233,3 +233,425 @@ def test_billing_security_gates(client: TestClient):
     # Unverified webhook must be rejected
     wh = client.post("/api/stripe/webhook", json={"type": "checkout.session.completed"})
     assert wh.status_code in (400, 503)
+
+
+def test_ide_language_detection_execution_preview_and_terminal(client: TestClient):
+    headers, _ = _register_and_auth(client, "idedev@example.com", "IDEDev")
+
+    # 1. Universal language detection (extension + extensionless content fallback)
+    assert client.post("/api/workspace/detect-language", headers=headers, json={"path": "index.html"}).json()["id"] == "html"
+    assert client.post("/api/workspace/detect-language", headers=headers, json={"path": "program.c"}).json()["id"] == "c"
+    assert client.post("/api/workspace/detect-language", headers=headers, json={"path": "Main.java"}).json()["id"] == "java"
+    content_det = client.post(
+        "/api/workspace/detect-language",
+        headers=headers,
+        json={"path": "extensionless_script", "content": "def hello():\n    return 'hi'\n"},
+    ).json()
+    assert content_det["id"] == "python"
+
+    # 2. HTML project starter + signed preview URL asset serving
+    web_proj = client.post("/api/projects", headers=headers, json={"name": "MyWebsite", "language": "html"}).json()
+    wpid = web_proj["id"]
+    run_cfg = client.get(f"/api/workspace/run-config?project_id={wpid}&active_file=index.html", headers=headers).json()
+    assert run_cfg["recommended_action"] == "preview_html"
+    assert run_cfg["html_entry"] == "index.html"
+
+    tok_res = client.post("/api/workspace/preview-token", headers=headers, json={"project_id": wpid, "entry_file": "index.html"})
+    assert tok_res.status_code == 200
+    preview_path = tok_res.json()["preview_path"]
+    html_resp = client.get(preview_path)
+    assert html_resp.status_code == 200 and "<html" in html_resp.text.lower()
+    token_only = tok_res.json()["preview_token"]
+    css_resp = client.get(f"/api/workspace/preview/{token_only}/style.css")
+    assert css_resp.status_code == 200 and "text/css" in css_resp.headers["content-type"]
+
+    # 3. Real Python execution
+    client.post(
+        "/api/workspace/write",
+        headers=headers,
+        json={"project_id": wpid, "path": "hello.py", "content": "print('ORION_PY_REAL_42')\n"},
+    )
+    py_run = client.post("/api/workspace/run", headers=headers, json={"project_id": wpid, "file_path": "hello.py"}).json()
+    assert py_run["status"] == "SUCCESS"
+    assert "ORION_PY_REAL_42" in py_run["stdout"]
+    assert len(py_run["compiler_logs"]) >= 1
+
+    # 4. Real Node.js JavaScript execution
+    client.post(
+        "/api/workspace/write",
+        headers=headers,
+        json={"project_id": wpid, "path": "hello.js", "content": "console.log('ORION_JS_REAL_99');\n"},
+    )
+    js_run = client.post("/api/workspace/run", headers=headers, json={"project_id": wpid, "file_path": "hello.js"}).json()
+    assert js_run["status"] == "SUCCESS"
+    assert "ORION_JS_REAL_99" in js_run["stdout"]
+
+    # 5. Real Java compilation + execution + real compiler diagnostics on syntax error
+    client.post(
+        "/api/workspace/write",
+        headers=headers,
+        json={
+            "project_id": wpid,
+            "path": "Main.java",
+            "content": 'public class Main {\n  public static void main(String[] args) {\n    System.out.println("ORION_JAVA_OK");\n  }\n}\n',
+        },
+    )
+    java_run = client.post("/api/workspace/run", headers=headers, json={"project_id": wpid, "file_path": "Main.java"}).json()
+    if run_cfg["toolchain"].get("javac"):
+        assert java_run["status"] == "SUCCESS"
+        assert "ORION_JAVA_OK" in java_run["stdout"]
+
+        client.post(
+            "/api/workspace/write",
+            headers=headers,
+            json={
+                "project_id": wpid,
+                "path": "Broken.java",
+                "content": "public class Broken {\n  public static void main(String[] args) {\n    int x = \n  }\n}\n",
+            },
+        )
+        java_bad = client.post("/api/workspace/build", headers=headers, json={"project_id": wpid, "file_path": "Broken.java"}).json()
+        assert java_bad["status"] == "COMPILATION_ERROR"
+        assert len(java_bad["problems"]) >= 1
+
+    # 6. Real Go execution (when installed) + Missing GCC honest behavior (never fabricated)
+    if run_cfg["toolchain"].get("go"):
+        client.post(
+            "/api/workspace/write",
+            headers=headers,
+            json={"project_id": wpid, "path": "main.go", "content": 'package main\nimport "fmt"\nfunc main(){ fmt.Println("ORION_GO_OK") }\n'},
+        )
+        go_run = client.post("/api/workspace/run", headers=headers, json={"project_id": wpid, "file_path": "main.go"}).json()
+        assert go_run["status"] == "SUCCESS"
+        assert "ORION_GO_OK" in go_run["stdout"]
+
+    if not run_cfg["toolchain"].get("gcc"):
+        client.post("/api/workspace/write", headers=headers, json={"project_id": wpid, "path": "prog.c", "content": "#include <stdio.h>\nint main(){return 0;}\n"})
+        c_run = client.post("/api/workspace/run", headers=headers, json={"project_id": wpid, "file_path": "prog.c"}).json()
+        assert c_run["status"] == "MISSING_TOOLCHAIN"
+        assert "not found" in c_run["stderr"].lower()
+
+    # 7. Real SQL execution via isolated :memory: SQLite
+    client.post(
+        "/api/workspace/write",
+        headers=headers,
+        json={"project_id": wpid, "path": "query.sql", "content": "SELECT 21 * 2 AS answer;\n"},
+    )
+    sql_run = client.post("/api/workspace/run", headers=headers, json={"project_id": wpid, "file_path": "query.sql"}).json()
+    assert sql_run["status"] == "SUCCESS"
+    assert "42" in sql_run["stdout"]
+
+    # 8. Genuine allowlisted terminal + shell injection rejection
+    term_ok = client.post("/api/workspace/terminal", headers=headers, json={"project_id": wpid, "command": "ls", "cwd": "."}).json()
+    assert term_ok["status"] == "SUCCESS" and "index.html" in term_ok["stdout"]
+
+    term_bad = client.post("/api/workspace/terminal", headers=headers, json={"project_id": wpid, "command": "ls && whoami", "cwd": "."}).json()
+    assert term_bad["status"] == "FAILED"
+
+
+def _parse_ide_sse(raw_text: str):
+    import json
+    meta = {}
+    chunks = []
+    for line in raw_text.splitlines():
+        if not line.startswith("data: "):
+            continue
+        payload = line[6:].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            obj = json.loads(payload)
+            if "ide_context" in obj:
+                meta = obj["ide_context"]
+            if "content" in obj:
+                chunks.append(obj["content"])
+        except Exception:
+            pass
+    return meta, "".join(chunks)
+
+
+def test_integrated_ai_coding_assistant_tests_1_to_7(client: TestClient):
+    headers, _ = _register_and_auth(client, "ideai@example.com", "IDEAITester")
+    proj = client.post("/api/projects", headers=headers, json={"name": "MyWebsite", "language": "html"}).json()
+    pid = proj["id"]
+
+    # Create a distinct Python file for Tests 1, 2, 5, 6
+    py_lines = [f"# spacer line {i}" for i in range(1, 20)]
+    py_lines.append("magic_orion_result = compute_fibonacci(n_items)")
+    py_lines.extend([
+        "def compute_fibonacci(limit):",
+        "    a, b = 0, 1",
+        "    for _ in range(limit):",
+        "        a, b = b, a + b",
+        "    return a",
+    ])
+    py_code = "\n".join(py_lines) + "\n"
+    client.post("/api/workspace/write", headers=headers, json={"project_id": pid, "path": "calc.py", "content": py_code})
+
+    # TEST 1: Open Python file -> "Explain this program." (using latest unsaved buffer)
+    t1 = client.post(
+        "/api/chat/ide/stream",
+        headers=headers,
+        json={
+            "project_id": pid,
+            "message": "Explain this program.",
+            "active_file": "calc.py",
+            "language": "Python",
+            "editor_content": py_code,
+        },
+    )
+    assert t1.status_code == 200 and "data: [DONE]" in t1.text
+    meta1, text1 = _parse_ide_sse(t1.text)
+    assert meta1["active_file"] == "calc.py"
+    assert "fibonacci" in text1.lower() or "compute_fibonacci" in text1.lower()
+
+    # TEST 2: Select one line -> "Explain this line."
+    t2 = client.post(
+        "/api/chat/ide/stream",
+        headers=headers,
+        json={
+            "project_id": pid,
+            "message": "Explain this line.",
+            "active_file": "Main.java",
+            "language": "Java",
+            "editor_content": "public class Main {\n  public static void main(String[] args) {\n    int result = a + b;\n  }\n}\n",
+            "selected_code": "int result = a + b;",
+            "selection_range": {"startLineNumber": 3, "endLineNumber": 3},
+            "cursor_line": 3,
+        },
+    )
+    assert t2.status_code == 200
+    meta2, text2 = _parse_ide_sse(t2.text)
+    assert meta2["scope"] == "selection" and meta2["used_selection"] is True
+    assert "result" in text2.lower() and ("a" in text2.lower() and "b" in text2.lower())
+
+    # TEST 3: Ask "Write a C program to find the largest of three numbers."
+    t3 = client.post(
+        "/api/chat/ide/stream",
+        headers=headers,
+        json={
+            "project_id": pid,
+            "message": "Write a C program to find the largest of three numbers.",
+            "active_file": "calc.py",
+            "language": "Python",
+            "editor_content": py_code,
+        },
+    )
+    assert t3.status_code == 200
+    _, text3 = _parse_ide_sse(t3.text)
+    assert "```c" in text3.lower() and "#include" in text3
+
+    # TEST 4: Ask "Create a CSS file for my existing HTML."
+    custom_html = '<!DOCTYPE html><html><body><div class="hero-card"><h1 id="orion-title">Orion Web</h1></div></body></html>\n'
+    client.post("/api/workspace/write", headers=headers, json={"project_id": pid, "path": "index.html", "content": custom_html})
+    t4 = client.post(
+        "/api/chat/ide/stream",
+        headers=headers,
+        json={
+            "project_id": pid,
+            "message": "Create a CSS file for my existing HTML.",
+            "active_file": "index.html",
+            "language": "HTML",
+            "editor_content": custom_html,
+            "open_tabs": ["index.html"],
+        },
+    )
+    assert t4.status_code == 200
+    meta4, text4 = _parse_ide_sse(t4.text)
+    assert "index.html" in meta4["files_included"]
+    assert "```css" in text4.lower() or "hero-card" in text4 or "orion-title" in text4
+
+    # TEST 5: Introduce Python syntax error, run real engine, ask "Fix this error."
+    broken_py = "def broken_fn(x):\n    if x > 0\n        return x\n"
+    client.post("/api/workspace/write", headers=headers, json={"project_id": pid, "path": "broken.py", "content": broken_py})
+    run_err = client.post("/api/workspace/run", headers=headers, json={"project_id": pid, "file_path": "broken.py"}).json()
+    assert run_err["status"] == "FAILED" and len(run_err["problems"]) >= 1
+
+    t5 = client.post(
+        "/api/chat/ide/stream",
+        headers=headers,
+        json={
+            "project_id": pid,
+            "message": "Fix this error.",
+            "active_file": "broken.py",
+            "language": "Python",
+            "editor_content": broken_py,
+            "execution_status": run_err["status"],
+            "runtime_errors": run_err["stderr"],
+            "problems": run_err["problems"],
+        },
+    )
+    assert t5.status_code == 200
+    meta5, text5 = _parse_ide_sse(t5.text)
+    assert meta5["scope"] == "debug" and meta5["included_errors"] is True
+    assert ":" in text5 or "syntax" in text5.lower()
+
+    # TEST 6: Unsaved line 20 explanation ("Explain line 20.")
+    t6 = client.post(
+        "/api/chat/ide/stream",
+        headers=headers,
+        json={
+            "project_id": pid,
+            "message": "Explain line 20.",
+            "active_file": "calc.py",
+            "language": "Python",
+            "editor_content": py_code,
+        },
+    )
+    assert t6.status_code == 200
+    meta6, text6 = _parse_ide_sse(t6.text)
+    assert meta6["scope"] == "line_reference"
+    assert "magic_orion_result" in text6 or "compute_fibonacci" in text6
+
+    # TEST 7: "Optimize this project." inspects multiple workspace files
+    t7 = client.post(
+        "/api/chat/ide/stream",
+        headers=headers,
+        json={
+            "project_id": pid,
+            "message": "Optimize this project.",
+            "active_file": "index.html",
+            "language": "HTML",
+            "editor_content": custom_html,
+            "open_tabs": ["index.html", "calc.py"],
+        },
+    )
+    assert t7.status_code == 200
+    meta7, text7 = _parse_ide_sse(t7.text)
+    assert meta7["scope"] == "project"
+    assert len(meta7["files_included"]) >= 2
+    assert len(text7.strip()) > 20
+
+
+def _wait_for_output(client: TestClient, headers: dict, session_id: str, needle: str, timeout_s: float = 10.0):
+    import time
+    deadline = time.time() + timeout_s
+    last = {}
+    while time.time() < deadline:
+        last = client.get(f"/api/workspace/exec/{session_id}?since=0", headers=headers).json()
+        if needle in last.get("stdout", "") or last.get("status") != "RUNNING":
+            return last
+        time.sleep(0.08)
+    return last
+
+
+def _wait_for_exit(client: TestClient, headers: dict, session_id: str, timeout_s: float = 12.0):
+    import time
+    deadline = time.time() + timeout_s
+    last = {}
+    while time.time() < deadline:
+        last = client.get(f"/api/workspace/exec/{session_id}?since=0", headers=headers).json()
+        if last.get("status") != "RUNNING":
+            return last
+        time.sleep(0.08)
+    return last
+
+
+def test_interactive_stdin_streaming_and_stop(client: TestClient):
+    headers, _ = _register_and_auth(client, "stdin@example.com", "StdinTester")
+    proj = client.post("/api/projects", headers=headers, json={"name": "Interactive Lab", "language": "python"}).json()
+    pid = proj["id"]
+
+    # 1. Python sequential input() -> immediate prompt flush BEFORE newline -> stdin delivery -> next prompt -> exit
+    py_interactive = (
+        'name = input("Enter your name: ")\n'
+        'age = input("Enter age: ")\n'
+        'print("Hello", name, "age", age)\n'
+    )
+    client.post("/api/workspace/write", headers=headers, json={"project_id": pid, "path": "greet.py", "content": py_interactive})
+    s1 = client.post("/api/workspace/exec/start", headers=headers, json={"project_id": pid, "file_path": "greet.py"}).json()
+    assert s1["status"] == "RUNNING"
+    sid1 = s1["session_id"]
+
+    p1 = _wait_for_output(client, headers, sid1, "Enter your name:")
+    assert p1["status"] == "RUNNING" and "Enter your name:" in p1["stdout"]
+
+    assert client.post(f"/api/workspace/exec/{sid1}/input", headers=headers, json={"data": "Srikar"}).status_code == 200
+    p2 = _wait_for_output(client, headers, sid1, "Enter age:")
+    assert p2["status"] == "RUNNING" and "Enter age:" in p2["stdout"]
+
+    assert client.post(f"/api/workspace/exec/{sid1}/input", headers=headers, json={"data": "21"}).status_code == 200
+    done1 = _wait_for_exit(client, headers, sid1)
+    assert done1["status"] == "SUCCESS" and done1["exit_code"] == 0
+    assert "Hello Srikar age 21" in done1["stdout"]
+
+    # Verify SSE stream replays cleanly after completion
+    sse_res = client.get(f"/api/workspace/exec/{sid1}/stream?since=0", headers=headers)
+    assert sse_res.status_code == 200 and "data: [DONE]" in sse_res.text
+    import json as _json
+    sse_stdout = "".join(
+        _json.loads(ln[6:]).get("text", "")
+        for ln in sse_res.text.splitlines()
+        if ln.startswith("data: {") and _json.loads(ln[6:]).get("stream") == "stdout"
+    )
+    assert "Hello Srikar age 21" in sse_stdout
+
+    # 2. Java Scanner interactive input
+    run_cfg = client.get(f"/api/workspace/run-config?project_id={pid}", headers=headers).json()
+    if run_cfg["toolchain"].get("javac"):
+        java_code = (
+            'import java.util.Scanner;\n'
+            'public class InteractiveJava {\n'
+            '  public static void main(String[] args) {\n'
+            '    Scanner sc = new Scanner(System.in);\n'
+            '    System.out.println("JAVA_PROMPT");\n'
+            '    String v = sc.nextLine();\n'
+            '    System.out.println("JAVA_GOT:" + v);\n'
+            '  }\n'
+            '}\n'
+        )
+        client.post("/api/workspace/write", headers=headers, json={"project_id": pid, "path": "InteractiveJava.java", "content": java_code})
+        s_j = client.post("/api/workspace/exec/start", headers=headers, json={"project_id": pid, "file_path": "InteractiveJava.java"}).json()
+        assert s_j["status"] == "RUNNING"
+        sj_id = s_j["session_id"]
+        _wait_for_output(client, headers, sj_id, "JAVA_PROMPT")
+        client.post(f"/api/workspace/exec/{sj_id}/input", headers=headers, json={"data": "OrionScanner"})
+        done_j = _wait_for_exit(client, headers, sj_id)
+        assert done_j["status"] == "SUCCESS" and "JAVA_GOT:OrionScanner" in done_j["stdout"]
+
+    # 3. Node.js readline / process.stdin interactive input + EOF close
+    js_code = (
+        "const readline = require('readline');\n"
+        "const rl = readline.createInterface({ input: process.stdin, output: process.stdout });\n"
+        "rl.question('JS_PROMPT ', (ans) => { console.log('JS_GOT:' + ans); rl.close(); });\n"
+    )
+    client.post("/api/workspace/write", headers=headers, json={"project_id": pid, "path": "interactive.js", "content": js_code})
+    s_n = client.post("/api/workspace/exec/start", headers=headers, json={"project_id": pid, "file_path": "interactive.js"}).json()
+    assert s_n["status"] == "RUNNING"
+    sn_id = s_n["session_id"]
+    _wait_for_output(client, headers, sn_id, "JS_PROMPT")
+    client.post(f"/api/workspace/exec/{sn_id}/input", headers=headers, json={"data": "NodeInput99"})
+    got_n = _wait_for_output(client, headers, sn_id, "JS_GOT:NodeInput99")
+    assert "JS_GOT:NodeInput99" in got_n["stdout"]
+    client.post(f"/api/workspace/exec/{sn_id}/input", headers=headers, json={"data": "", "append_newline": False, "eof": True})
+    done_n = _wait_for_exit(client, headers, sn_id)
+    assert done_n["status"] == "SUCCESS"
+
+    # 4. Go fmt.Scanln interactive input (when go toolchain is present)
+    if run_cfg["toolchain"].get("go"):
+        go_code = (
+            'package main\nimport "fmt"\nfunc main() {\n'
+            '    var s string\n'
+            '    fmt.Println("GO_PROMPT")\n'
+            '    fmt.Scanln(&s)\n'
+            '    fmt.Println("GO_GOT:" + s)\n'
+            '}\n'
+        )
+        client.post("/api/workspace/write", headers=headers, json={"project_id": pid, "path": "interactive_go.go", "content": go_code})
+        s_g = client.post("/api/workspace/exec/start", headers=headers, json={"project_id": pid, "file_path": "interactive_go.go"}).json()
+        assert s_g["status"] == "RUNNING"
+        sg_id = s_g["session_id"]
+        _wait_for_output(client, headers, sg_id, "GO_PROMPT")
+        client.post(f"/api/workspace/exec/{sg_id}/input", headers=headers, json={"data": "Gopher88"})
+        done_g = _wait_for_exit(client, headers, sg_id)
+        assert done_g["status"] == "SUCCESS" and "GO_GOT:Gopher88" in done_g["stdout"]
+
+    # 5. Interactive Stop terminates a waiting process cleanly
+    client.post("/api/workspace/write", headers=headers, json={"project_id": pid, "path": "wait_forever.py", "content": "x = input('HOLD:')\n"})
+    s_stop = client.post("/api/workspace/exec/start", headers=headers, json={"project_id": pid, "file_path": "wait_forever.py"}).json()
+    ss_id = s_stop["session_id"]
+    _wait_for_output(client, headers, ss_id, "HOLD:")
+    stop_res = client.post(f"/api/workspace/exec/{ss_id}/stop", headers=headers).json()
+    assert stop_res["status"] == "STOPPED"
+    done_s = _wait_for_exit(client, headers, ss_id)
+    assert done_s["status"] == "STOPPED"

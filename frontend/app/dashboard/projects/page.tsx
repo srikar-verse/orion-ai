@@ -486,9 +486,13 @@ export default function ProjectsAndMemoryPage() {
                   className="w-full px-3 py-2 rounded-lg text-sm orion-input"
                 >
                   <option value="python">Python</option>
+                  <option value="html">HTML / CSS / JS Website</option>
+                  <option value="javascript">JavaScript (Node.js)</option>
                   <option value="typescript">TypeScript</option>
-                  <option value="javascript">JavaScript</option>
-                  <option value="html">HTML / CSS</option>
+                  <option value="java">Java</option>
+                  <option value="c">C</option>
+                  <option value="cpp">C++</option>
+                  <option value="go">Go</option>
                 </select>
               </div>
               <div>

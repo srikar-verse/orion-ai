@@ -74,6 +74,7 @@ Authorization: Bearer <YOUR_JWT_TOKEN>
 | `GET` | `/api/chat/sessions/{session_id}/messages` | Yes | Retrieve ordered messages in a session |
 | `POST` | `/api/chat/sessions/{session_id}/stream` | Yes | Stream persisted AI reply (`content`, `double_verify`, `use_memory`, `retry`) via SSE |
 | `POST` | `/api/chat/code/stream` | Yes | Stream Coding Assistant explanation/generation (`prompt`, `code`, `language`, `action`, `project_id`, `double_verify`) via SSE |
+| `POST` | `/api/chat/ide/stream` | Yes | Stream live IDE context-aware AI chat connected to unsaved editor buffer, selection, cursor line, project files, and compiler errors via SSE |
 
 ---
 
@@ -109,7 +110,22 @@ All filesystem routes scope paths strictly inside `WORKSPACES_ROOT/user_{id}/pro
 | `POST` | `/api/workspace/delete-info` | Yes | Preview impact before deleting file/directory |
 | `POST` | `/api/workspace/delete` | Yes | Delete file/directory within project |
 | `POST` | `/api/workspace/duplicate` | Yes | Duplicate a file inside the project |
-| `POST` | `/api/workspace/run-command` | Yes | Execute isolated Docker container command when Docker sandbox is enabled; returns `status: "DISABLED"` safely when unavailable |
+| `POST` | `/api/workspace/detect-language` | Yes | Detect language by filename/extension or code content heuristics |
+| `GET` | `/api/workspace/run-config` | Yes | Inspect project entry points, `package.json` scripts, smart run action, and host toolchains |
+| `POST` | `/api/workspace/build` | Yes | Compile/check active file and return structured compiler diagnostics (`problems[]`) |
+| `POST` | `/api/workspace/run` | Yes | Compile/execute active file or `npm_script` (or trigger HTML preview) via Docker or trusted local runner |
+| `POST` | `/api/workspace/stop` | Yes | Terminate active process by `run_id` |
+| `POST` | `/api/workspace/exec/start` | Yes | Start a persistent interactive execution session with live `stdin`/`stdout`/`stderr` |
+| `GET` | `/api/workspace/exec/{session_id}` | Yes | Poll incremental stdout/stderr/stdin events and process status (`since` sequence) |
+| `GET` | `/api/workspace/exec/{session_id}/stream` | Yes | Stream real-time stdout/stderr/stdin/exit events via SSE (`text/event-stream`) |
+| `POST` | `/api/workspace/exec/{session_id}/input` | Yes | Write live keyboard `stdin` bytes (or `eof`) into a running program |
+| `POST` | `/api/workspace/exec/{session_id}/stop` | Yes | Stop an active interactive execution session |
+| `POST` | `/api/workspace/terminal` | Yes | Execute allowlisted developer CLI commands scoped inside project `cwd` in trusted local mode |
+| `POST` | `/api/workspace/import-zip` | Yes | Extract an uploaded `.zip` project archive safely into workspace |
+| `POST` | `/api/workspace/import-files` | Yes | Batch-import folder files preserving nested structure |
+| `POST` | `/api/workspace/preview-token` | Yes | Mint signed short-lived token for live HTML/CSS/JS workspace preview |
+| `GET` | `/api/workspace/preview/{preview_token}/{asset_path}` | Token | Serve live HTML/CSS/JS/image assets cleanly with JS error bridge |
+| `POST` | `/api/workspace/run-command` | Yes | Run file execution or allowlisted command via Docker sandbox or trusted local runner (`DISABLED` in public prod without Docker) |
 | `GET` | `/api/workspace/git-status` | Yes | Run `git status` inside project directory when `.git` exists |
 | `POST` | `/api/workspace/debug` | Yes | Diagnose traceback/error and produce AI unified diff patch |
 | `POST` | `/api/workspace/apply-fix` | Yes | Apply fix with automatic `.orion_backups` snapshot |

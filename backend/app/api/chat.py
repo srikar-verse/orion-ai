@@ -14,9 +14,12 @@ from app.schemas.schemas import (
     ChatSessionResponse,
     ChatMessageCreate,
     ChatMessageResponse,
+    IDEChatRequest,
 )
 from app.services.ai_service import AIService
 from app.services.context_service import ContextManager
+from app.services.ide_context_manager import IDEContextManager
+from app.services.project_service import ProjectWorkspaceService
 from app.services.usage_service import UsageService
 
 logger = logging.getLogger("orion.chat")
@@ -348,3 +351,70 @@ async def stream_coding_response(
             yield "data: [DONE]\n\n"
 
     return StreamingResponse(code_generator(), media_type="text/event-stream")
+
+
+@router.post("/ide/stream")
+async def stream_ide_chat_endpoint(
+    payload: IDEChatRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Project-aware, editor-connected IDE coding assistant SSE stream."""
+    if not UsageService.can_chat(db, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Daily chat quota limit exceeded. Upgrade to Orion Pro for unlimited IDE chats.",
+        )
+
+    try:
+        project, proj_dir = ProjectWorkspaceService.resolve_user_project(db, current_user, payload.project_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    ide_context_block, ide_meta = IDEContextManager.build_ide_prompt_context(
+        proj_dir=proj_dir,
+        project_name=project.name,
+        message=payload.message,
+        active_file=payload.active_file,
+        language=payload.language,
+        editor_content=payload.editor_content,
+        selected_code=payload.selected_code,
+        selection_range=payload.selection_range,
+        cursor_line=payload.cursor_line,
+        cursor_column=payload.cursor_column,
+        open_tabs=payload.open_tabs,
+        execution_status=payload.execution_status,
+        compiler_output=payload.compiler_output,
+        runtime_errors=payload.runtime_errors,
+        problems=payload.problems,
+        mode=payload.mode,
+    )
+
+    memory_context = ContextManager.build_context_prompt_block(
+        db, current_user.id, project_id=project.id, query=payload.message[:300]
+    )
+    UsageService.increment_chat(db, current_user.id)
+
+    clean_history = [
+        {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
+        for m in (payload.history or [])[-8:]
+        if m.get("role") in ("user", "assistant") and m.get("content")
+    ]
+
+    async def ide_generator():
+        try:
+            async for chunk in AIService.stream_ide_chat(
+                message=payload.message,
+                ide_context_block=ide_context_block,
+                ide_meta=ide_meta,
+                history=clean_history,
+                memory_context=memory_context,
+                double_verify=payload.double_verify,
+            ):
+                yield chunk
+        except Exception as exc:
+            logger.exception("IDE chat stream error: %s", exc)
+            yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+            yield "data: [DONE]\n\n"
+
+    return StreamingResponse(ide_generator(), media_type="text/event-stream")

@@ -1,6 +1,11 @@
 import asyncio
 import json
+import sys
+import io
 from app.services.ai_service import AIService
+
+if sys.platform == 'win32':
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 
 TEST_PROMPTS = [
     "What is artificial intelligence?",

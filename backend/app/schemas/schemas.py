@@ -322,3 +322,70 @@ class InstallDependencyRequest(BaseModel):
     ecosystem: str
     package_name: str
     project_id: Optional[int] = None
+
+
+class DetectLanguageRequest(BaseModel):
+    path: Optional[str] = None
+    content: Optional[str] = None
+    language_id: Optional[str] = None
+
+
+class ExecuteRequest(BaseModel):
+    project_id: Optional[int] = None
+    file_path: Optional[str] = None
+    language: Optional[str] = None
+    npm_script: Optional[str] = None
+    build_only: bool = False
+    timeout_seconds: Optional[int] = 15
+
+
+class StopExecutionRequest(BaseModel):
+    run_id: Optional[str] = None
+
+
+class TerminalCommandRequest(BaseModel):
+    project_id: Optional[int] = None
+    command: str
+    cwd: str = "."
+    timeout_seconds: int = 20
+
+
+class PreviewTokenRequest(BaseModel):
+    project_id: Optional[int] = None
+    entry_file: Optional[str] = None
+
+
+class ImportFileItem(BaseModel):
+    path: str
+    content: str
+
+
+class ImportFilesRequest(BaseModel):
+    project_id: Optional[int] = None
+    files: List[ImportFileItem]
+
+
+class IDEChatRequest(BaseModel):
+    project_id: Optional[int] = None
+    message: str = Field(..., min_length=1)
+    history: List[dict] = []
+    active_file: Optional[str] = None
+    language: Optional[str] = None
+    editor_content: Optional[str] = None
+    selected_code: Optional[str] = None
+    selection_range: Optional[dict] = None
+    cursor_line: Optional[int] = 1
+    cursor_column: Optional[int] = 1
+    open_tabs: List[str] = []
+    execution_status: Optional[str] = None
+    compiler_output: Optional[str] = None
+    runtime_errors: Optional[str] = None
+    problems: List[dict] = []
+    double_verify: bool = False
+    mode: Optional[str] = None
+
+
+class ExecInputRequest(BaseModel):
+    data: str = ""
+    append_newline: bool = True
+    eof: bool = False

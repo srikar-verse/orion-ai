@@ -1,7 +1,9 @@
+import datetime
+import io
 import os
 import re
 import shutil
-import datetime
+import zipfile
 from typing import Dict, Any, List, Optional, Tuple
 from sqlalchemy.orm import Session
 from app.core.config import settings
@@ -23,19 +25,23 @@ STARTER_TEMPLATES = {
         "README.md": "# {name}\n\n{description}\n",
     },
     "javascript": {
+        "package.json": (
+            '{{\n  "name": "orion-node-app",\n  "version": "1.0.0",\n  "main": "index.js",\n'
+            '  "scripts": {{\n    "start": "node index.js",\n    "check": "node --check index.js"\n  }}\n}}\n'
+        ),
         "index.js": (
-            'function greet(name) {\n'
-            '  return `Hello from ${name} on Orion AI!`;\n'
-            '}\n\n'
+            'function greet(name) {{\n'
+            '  return `Hello from ${{name}} on Orion AI!`;\n'
+            '}}\n\n'
             'console.log(greet("Orion Developer"));\n'
         ),
         "README.md": "# {name}\n\n{description}\n",
     },
     "typescript": {
         "index.ts": (
-            'export function greet(name: string): string {\n'
-            '  return `Hello from ${name} on Orion AI!`;\n'
-            '}\n\n'
+            'export function greet(name: string): string {{\n'
+            '  return `Hello from ${{name}} on Orion AI!`;\n'
+            '}}\n\n'
             'console.log(greet("Orion Developer"));\n'
         ),
         "README.md": "# {name}\n\n{description}\n",
@@ -43,10 +49,52 @@ STARTER_TEMPLATES = {
     "html": {
         "index.html": (
             '<!DOCTYPE html>\n<html lang="en">\n<head>\n  <meta charset="UTF-8" />\n'
-            '  <title>{name}</title>\n  <link rel="stylesheet" href="styles.css" />\n'
-            '</head>\n<body>\n  <h1>{name}</h1>\n  <p>{description}</p>\n</body>\n</html>\n'
+            '  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n'
+            '  <title>{name}</title>\n  <link rel="stylesheet" href="style.css" />\n'
+            '</head>\n<body>\n  <main class="card">\n    <h1>{name}</h1>\n    <p>{description}</p>\n'
+            '    <button id="ping-btn">Test Interactive JS</button>\n    <p id="status"></p>\n'
+            '  </main>\n  <script src="script.js"></script>\n</body>\n</html>\n'
         ),
-        "styles.css": "body { font-family: system-ui, sans-serif; padding: 2rem; background: #111318; color: #f3f4f6; }\n",
+        "style.css": (
+            "body {{ font-family: system-ui, sans-serif; padding: 2rem; background: #0d1117; color: #e6edf3; }}\n"
+            ".card {{ max-width: 540px; margin: 2rem auto; padding: 1.5rem; background: #161b22; border: 1px solid #30363d; border-radius: 12px; }}\n"
+            "button {{ margin-top: 1rem; padding: 0.5rem 1rem; border-radius: 8px; border: none; background: #2563eb; color: #fff; cursor: pointer; }}\n"
+        ),
+        "script.js": (
+            'document.getElementById("ping-btn")?.addEventListener("click", () => {{\n'
+            '  const el = document.getElementById("status");\n'
+            '  if (el) el.textContent = "JavaScript executed cleanly at " + new Date().toLocaleTimeString();\n'
+            '}});\n'
+        ),
+    },
+    "c": {
+        "main.c": (
+            '#include <stdio.h>\n\nint main(void) {{\n'
+            '    printf("Hello from C in Orion IDE!\\n");\n'
+            '    return 0;\n}}\n'
+        ),
+    },
+    "cpp": {
+        "main.cpp": (
+            '#include <iostream>\n\nint main() {{\n'
+            '    std::cout << "Hello from C++ in Orion IDE!" << std::endl;\n'
+            '    return 0;\n}}\n'
+        ),
+    },
+    "java": {
+        "Main.java": (
+            'public class Main {{\n'
+            '    public static void main(String[] args) {{\n'
+            '        System.out.println("Hello from Java in Orion IDE!");\n'
+            '    }}\n}}\n'
+        ),
+    },
+    "go": {
+        "main.go": (
+            'package main\n\nimport "fmt"\n\nfunc main() {{\n'
+            '    fmt.Println("Hello from Go in Orion IDE!")\n'
+            '}}\n'
+        ),
     },
 }
 
@@ -242,3 +290,35 @@ class ProjectWorkspaceService:
     def touch_project(cls, db: Session, project: Project) -> None:
         project.updated_at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         db.commit()
+
+    @classmethod
+    def import_zip_bytes(cls, proj_dir: str, zip_bytes: bytes, max_files: int = 200) -> List[str]:
+        """Safely extract a project ZIP archive into proj_dir preventing ZipSlip traversal."""
+        imported: List[str] = []
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            members = [m for m in zf.infolist() if not m.is_dir()]
+            # Strip common single top-level root folder when archive wraps a directory
+            parts_list = [m.filename.replace("\\", "/").strip("/").split("/") for m in members]
+            strip_prefix = ""
+            if parts_list and all(len(p) > 1 for p in parts_list) and len({p[0] for p in parts_list}) == 1:
+                strip_prefix = parts_list[0][0] + "/"
+
+            for info in members:
+                if len(imported) >= max_files:
+                    break
+                if info.file_size > 2 * 1024 * 1024:
+                    continue
+                rel = info.filename.replace("\\", "/").lstrip("/")
+                if strip_prefix and rel.startswith(strip_prefix):
+                    rel = rel[len(strip_prefix):]
+                if not rel:
+                    continue
+                segments = [s for s in rel.split("/") if s]
+                if any(seg in cls.IGNORED_DIRS or seg in ("..", ".") for seg in segments):
+                    continue
+                target_abs = safe_resolve_within(proj_dir, rel)
+                os.makedirs(os.path.dirname(target_abs), exist_ok=True)
+                with zf.open(info, "r") as src, open(target_abs, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                imported.append(rel)
+        return imported

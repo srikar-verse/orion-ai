@@ -92,7 +92,8 @@ export const api = {
     onChunkOrCallbacks: ((text: string) => void) | SSEEventCallbacks,
     onDoneArg?: () => void,
     onErrorArg?: (error: Error) => void,
-    signalArg?: AbortSignal
+    signalArg?: AbortSignal,
+    method: "POST" | "GET" = "POST"
   ) {
     const callbacks: SSEEventCallbacks =
       typeof onChunkOrCallbacks === "function"
@@ -105,9 +106,10 @@ export const api = {
         : onChunkOrCallbacks;
 
     const url = `${API_BASE_URL}${endpoint}`;
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-    };
+    const headers: Record<string, string> = {};
+    if (method === "POST") {
+      headers["Content-Type"] = "application/json";
+    }
 
     const token = getAuthToken();
     if (token) {
@@ -115,12 +117,15 @@ export const api = {
     }
 
     try {
-      const response = await fetch(url, {
-        method: "POST",
+      const fetchInit: RequestInit = {
+        method,
         headers,
-        body: JSON.stringify(body),
         signal: callbacks.signal,
-      });
+      };
+      if (method === "POST" && body !== undefined) {
+        fetchInit.body = JSON.stringify(body);
+      }
+      const response = await fetch(url, fetchInit);
 
       if (!response.ok) {
         handleUnauthorized(response.status);

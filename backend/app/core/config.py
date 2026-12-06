@@ -85,6 +85,8 @@ class Settings:
     SANDBOX_TIMEOUT_SECONDS: int = int(os.getenv("SANDBOX_TIMEOUT_SECONDS", "15"))
     SANDBOX_MEMORY_LIMIT: str = os.getenv("SANDBOX_MEMORY_LIMIT", "128m")
     SANDBOX_CPU_LIMIT: str = os.getenv("SANDBOX_CPU_LIMIT", "0.5")
+    ENABLE_LOCAL_EXECUTION: bool = _bool_env("ENABLE_LOCAL_EXECUTION", default=(not IS_PRODUCTION))
+    EXECUTION_MAX_OUTPUT_CHARS: int = int(os.getenv("EXECUTION_MAX_OUTPUT_CHARS", "32768"))
 
     @classmethod
     def is_stripe_configured(cls) -> bool:

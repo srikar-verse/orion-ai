@@ -66,3 +66,27 @@ def get_current_user(token: Optional[str] = Depends(oauth2_scheme), db: Session 
     if user is None:
         raise credentials_exception
     return user
+
+
+def create_preview_token(user_id: int, project_id: int, ttl_minutes: int = 120) -> str:
+    """Create a scoped short-lived JWT used exclusively to serve HTML/CSS/JS preview assets."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    payload = {
+        "scope": "workspace_preview",
+        "uid": int(user_id),
+        "pid": int(project_id),
+        "iat": now,
+        "exp": now + datetime.timedelta(minutes=ttl_minutes),
+    }
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def verify_preview_token(token: str) -> dict:
+    """Validate and decode a scoped workspace preview JWT."""
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        if payload.get("scope") != "workspace_preview" or "uid" not in payload or "pid" not in payload:
+            raise HTTPException(status_code=403, detail="Invalid preview token scope")
+        return payload
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=403, detail="Invalid or expired preview token")

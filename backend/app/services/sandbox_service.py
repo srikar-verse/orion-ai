@@ -35,10 +35,14 @@ class SandboxService:
     @classmethod
     def get_status(cls, force_refresh: bool = False) -> Dict[str, Any]:
         now = time.time()
+        local_enabled = (not settings.IS_PRODUCTION) and settings.ENABLE_LOCAL_EXECUTION
         if not force_refresh and (now - cls._docker_checked_at) < 30:
+            docker_enabled = cls._docker_available and settings.SANDBOX_MODE == "docker"
             return {
                 "sandbox_mode": settings.SANDBOX_MODE,
-                "execution_enabled": cls._docker_available and settings.SANDBOX_MODE == "docker",
+                "execution_enabled": docker_enabled,
+                "local_execution_enabled": local_enabled,
+                "effective_execution_enabled": docker_enabled or local_enabled,
                 "docker_available": cls._docker_available,
                 "reason": cls._docker_reason,
                 "limits": {
@@ -54,8 +58,9 @@ class SandboxService:
         if not docker_bin:
             cls._docker_available = False
             cls._docker_reason = (
-                "Isolated sandbox execution is disabled: Docker CLI/daemon is not installed on this host. "
-                "Static syntax & AST validation remain active; container-isolated execution activates automatically when Docker is available."
+                "Trusted local development execution is active; Docker container sandbox is unavailable (Docker CLI not installed)."
+                if local_enabled
+                else "Isolated sandbox execution is disabled: Docker CLI/daemon is not installed on this host. Static syntax & AST validation remain active."
             )
         else:
             try:
@@ -71,16 +76,20 @@ class SandboxService:
                 else:
                     cls._docker_available = False
                     cls._docker_reason = (
-                        "Docker CLI found, but the Docker daemon is not running. "
-                        "Start Docker to enable isolated code execution."
+                        "Docker CLI found, but the Docker daemon is not running. Trusted local runner active."
+                        if local_enabled
+                        else "Docker CLI found, but the Docker daemon is not running. Start Docker to enable isolated code execution."
                     )
             except Exception as exc:
                 cls._docker_available = False
                 cls._docker_reason = f"Docker daemon probe failed: {exc}"
 
+        docker_enabled = cls._docker_available and settings.SANDBOX_MODE == "docker"
         return {
             "sandbox_mode": settings.SANDBOX_MODE,
-            "execution_enabled": cls._docker_available and settings.SANDBOX_MODE == "docker",
+            "execution_enabled": docker_enabled,
+            "local_execution_enabled": local_enabled,
+            "effective_execution_enabled": docker_enabled or local_enabled,
             "docker_available": cls._docker_available,
             "reason": cls._docker_reason,
             "limits": {
@@ -151,11 +160,30 @@ class SandboxService:
             except Exception as exc:
                 return {"status": "SKIPPED", "language": "JavaScript", "valid": True, "details": f"Syntax check skipped: {exc}"}
 
+        if ext in (".html", ".htm"):
+            return {
+                "status": "VALID",
+                "language": "HTML",
+                "valid": True,
+                "details": f"HTML document verified ({len(content.splitlines())} lines). Ready for live preview.",
+            }
+
+        if ext == ".css":
+            if content.count("{") != content.count("}"):
+                return {
+                    "status": "SYNTAX_ERROR",
+                    "language": "CSS",
+                    "valid": False,
+                    "line": 1,
+                    "details": "Unbalanced curly braces `{` / `}` in CSS stylesheet.",
+                }
+            return {"status": "VALID", "language": "CSS", "valid": True, "details": "CSS syntax check passed."}
+
         return {
             "status": "CHECKED",
             "language": ext.lstrip(".").upper() or "Text",
             "valid": True,
-            "details": f"File saved ({len(content.splitlines())} lines). Full runtime check requires Docker sandbox.",
+            "details": f"File saved ({len(content.splitlines())} lines).",
         }
 
     @classmethod

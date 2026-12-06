@@ -1,42 +1,57 @@
 "use client";
 
-import React, { useState, useEffect, useRef, Suspense, useMemo } from "react";
+import React, { useState, useEffect, useRef, Suspense, useMemo, useCallback } from "react";
 import { useSearchParams } from "next/navigation";
 import { api } from "../../../services/api";
 import {
   Play,
   Square,
+  Hammer,
   Trash2,
-  Copy,
-  Check,
   Plus,
   Search,
   CheckCircle2,
-  AlertTriangle,
-  Terminal as TerminalIcon,
-  FileCode2,
   Folder,
   FolderOpen,
+  FolderUp,
   ChevronDown,
   ChevronRight,
   X,
   Save,
+  FilePlus2,
   RotateCcw,
   Wrench,
-  Sparkles,
   Pin,
-  ShieldCheck,
   Edit3,
   Files,
-  Loader2,
   PanelLeft,
   PanelRight,
+  Globe,
 } from "lucide-react";
-import ReactMarkdown from "react-markdown";
 import toast from "react-hot-toast";
 import AddModal, { AddModalTab } from "../../components/ide/AddModal";
 import SafeDeleteModal from "../../components/ide/SafeDeleteModal";
 import DiffViewer from "../../components/ide/DiffViewer";
+import MonacoCodeEditor, {
+  EditorProblem,
+  EditorSelection,
+  MonacoCodeEditorHandle,
+} from "../../../components/ide/MonacoCodeEditor";
+import HtmlPreviewPane from "../../../components/ide/HtmlPreviewPane";
+import IdeBottomPanel, {
+  BottomPanelTab,
+  CompilerLogItem,
+  LiveExecSessionState,
+} from "../../../components/ide/IdeBottomPanel";
+import IdeAiChatPanel, {
+  IdeAiChatPanelHandle,
+} from "../../../components/ide/IdeAiChatPanel";
+import {
+  ALL_LANGUAGE_SPECS,
+  detectFileLanguage,
+  getLanguageSpecById,
+  LanguageSpec,
+} from "../../../lib/languageDetection";
 
 interface ProjectItem {
   id: number;
@@ -60,32 +75,6 @@ interface TreeNode {
   children: TreeNode[];
   entry?: WorkspaceEntry;
 }
-
-const LANGUAGES = [
-  "Python",
-  "C",
-  "C++",
-  "Java",
-  "JavaScript",
-  "TypeScript",
-  "HTML",
-  "CSS",
-  "SQL",
-  "JSON",
-  "Markdown",
-];
-
-const CODE_ACTIONS = [
-  "Generate",
-  "Explain",
-  "Debug",
-  "Refactor",
-  "Optimize",
-  "Review",
-  "Generate Tests",
-  "Explain Error",
-  "Convert",
-];
 
 function buildHierarchy(entries: WorkspaceEntry[]): TreeNode[] {
   const root: Record<string, TreeNode> = {};
@@ -126,6 +115,10 @@ function CodingIdeInner() {
   const searchParams = useSearchParams();
   const initialProjectParam = searchParams.get("project");
 
+  const editorRef = useRef<MonacoCodeEditorHandle | null>(null);
+  const aiChatRef = useRef<IdeAiChatPanelHandle | null>(null);
+  const execStreamAbortRef = useRef<AbortController | null>(null);
+
   const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [projectId, setProjectId] = useState<number | null>(null);
   const [fileTree, setFileTree] = useState<WorkspaceEntry[]>([]);
@@ -133,38 +126,44 @@ function CodingIdeInner() {
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<any[] | null>(null);
 
+  // Multi-tab editor state (cache content per tab so unsaved edits persist while switching tabs)
   const [openTabs, setOpenTabs] = useState<{ path: string; isModified: boolean }[]>([]);
+  const [tabBuffers, setTabBuffers] = useState<Record<string, { content: string; saved: string }>>({});
   const [activeFilePath, setActiveFilePath] = useState<string>("");
   const [code, setCode] = useState<string>("");
   const [savedCode, setSavedCode] = useState<string>("");
   const [codeState, setCodeState] = useState<
-    "saved" | "unsaved" | "generated" | "static_valid" | "executed_ok" | "executed_fail" | "sandbox_disabled"
+    "saved" | "unsaved" | "generated" | "static_valid" | "executed_ok" | "executed_fail" | "preview_live" | "disabled"
   >("saved");
   const [isSaving, setIsSaving] = useState(false);
 
-  // Mobile/Tablet Pane Visibility
+  // Language & Cursor Status
+  const [detectedSpec, setDetectedSpec] = useState<LanguageSpec>(() => detectFileLanguage(""));
+  const [manualLangOverride, setManualLangOverride] = useState<string | null>(null);
+  const [cursorPos, setCursorPos] = useState<{ line: number; column: number }>({ line: 1, column: 1 });
+  const [selection, setSelection] = useState<EditorSelection | null>(null);
+
+  // Layout Panes
   const [showExplorer, setShowExplorer] = useState(true);
   const [showAssistant, setShowAssistant] = useState(true);
 
-  // Bottom Execution & Diagnostics
-  const [bottomTab, setBottomTab] = useState<"execution" | "diagnostics" | "tools" | "changes">("execution");
-  const [sandboxStatus, setSandboxStatus] = useState<any>(null);
+  // HTML Live Preview
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewEntryFile, setPreviewEntryFile] = useState<string>("index.html");
+  const [previewRefreshKey, setPreviewRefreshKey] = useState<number>(1);
+
+  // Bottom 5-Tab Execution & Diagnostics
+  const [bottomTab, setBottomTab] = useState<BottomPanelTab>("output");
+  const [runConfig, setRunConfig] = useState<any>(null);
+  const [selectedNpmScript, setSelectedNpmScript] = useState<string>("");
   const [execResult, setExecResult] = useState<any>(null);
   const [staticResult, setStaticResult] = useState<any>(null);
+  const [liveSession, setLiveSession] = useState<LiveExecSessionState | null>(null);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [isRunning, setIsRunning] = useState(false);
-  const [systemLangInfo, setSystemLangInfo] = useState<any>(null);
-  const [recentChanges, setRecentChanges] = useState<any[]>([]);
-
-  // AI Coding Assistant
-  const [selectedLang, setSelectedLang] = useState("Python");
-  const [selectedAction, setSelectedAction] = useState("Explain");
-  const [targetConvertLang, setTargetConvertLang] = useState("TypeScript");
-  const [assistantNotes, setAssistantNotes] = useState("");
-  const [doubleVerify, setDoubleVerify] = useState(false);
-  const [aiResponse, setAiResponse] = useState("");
-  const [aiVerification, setAiVerification] = useState<any>(null);
-  const [isAiStreaming, setIsAiStreaming] = useState(false);
-  const aiAbortRef = useRef<AbortController | null>(null);
+  const [problems, setProblems] = useState<EditorProblem[]>([]);
+  const [compilerLogs, setCompilerLogs] = useState<CompilerLogItem[]>([]);
+  const [debugConsoleLines, setDebugConsoleLines] = useState<string[]>([]);
 
   // Modals
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
@@ -177,43 +176,24 @@ function CodingIdeInner() {
   const [isDiffOpen, setIsDiffOpen] = useState(false);
   const [isApplyingFix, setIsApplyingFix] = useState(false);
 
-  useEffect(() => {
-    initProjects();
-    api.get("/api/workspace/sandbox-status").then(setSandboxStatus).catch(() => {});
+  const effectiveSpec = useMemo(
+    () => (manualLangOverride ? getLanguageSpecById(manualLangOverride) : detectedSpec),
+    [manualLangOverride, detectedSpec]
+  );
+
+  const loadRunConfig = useCallback(async (pid: number | null, activePath: string) => {
+    if (pid === null) return;
+    try {
+      const qs = new URLSearchParams({ project_id: String(pid) });
+      if (activePath) qs.set("active_file", activePath);
+      const cfg = await api.get(`/api/workspace/run-config?${qs.toString()}`);
+      setRunConfig(cfg);
+      const scripts = cfg?.package_scripts ? Object.keys(cfg.package_scripts) : [];
+      setSelectedNpmScript((prev) => (prev && scripts.includes(prev) ? prev : scripts[0] || ""));
+    } catch { }
   }, []);
 
-  const initProjects = async () => {
-    try {
-      const list = await api.get<ProjectItem[]>("/api/projects");
-      setProjects(list);
-      const paramId = initialProjectParam ? Number(initialProjectParam) : null;
-      const chosen = paramId && list.some((p) => p.id === paramId) ? paramId : list[0]?.id ?? null;
-      if (chosen !== null) {
-        await switchProject(chosen);
-      }
-    } catch (err: any) {
-      toast.error(err.message || "Failed to load projects");
-    }
-  };
-
-  const switchProject = async (pid: number) => {
-    setProjectId(pid);
-    setOpenTabs([]);
-    setActiveFilePath("");
-    setCode("");
-    setSavedCode("");
-    setExecResult(null);
-    setStaticResult(null);
-    setSearchResults(null);
-    const files = await loadTree(pid);
-    await loadProjectMeta(pid);
-    const firstFile = files.find((f) => !f.is_dir);
-    if (firstFile) {
-      await openFile(firstFile.path, pid);
-    }
-  };
-
-  const loadTree = async (pid = projectId): Promise<WorkspaceEntry[]> => {
+  const loadTree = useCallback(async (pid: number | null): Promise<WorkspaceEntry[]> => {
     if (pid === null) return [];
     try {
       const res = await api.get(`/api/workspace/tree?project_id=${pid}`);
@@ -223,41 +203,109 @@ function CodingIdeInner() {
     } catch {
       return [];
     }
-  };
+  }, []);
 
-  const loadProjectMeta = async (pid = projectId) => {
-    if (pid === null) return;
-    try {
-      const [langRes, chgRes] = await Promise.all([
-        api.get(`/api/workspace/languages?project_id=${pid}`).catch(() => null),
-        api.get("/api/workspace/recent-changes").catch(() => ({ changes: [] })),
-      ]);
-      if (langRes) setSystemLangInfo(langRes);
-      setRecentChanges(chgRes.changes || []);
-    } catch {}
-  };
+  const openFile = useCallback(
+    async (filePath: string, pid: number | null = projectId, forceReload = false) => {
+      if (pid === null || !filePath) return;
 
-  const openFile = async (filePath: string, pid = projectId) => {
-    if (pid === null) return;
-    setActiveFilePath(filePath);
-    setOpenTabs((prev) => (prev.some((t) => t.path === filePath) ? prev : [...prev, { path: filePath, isModified: false }]));
-    try {
-      const res = await api.post("/api/workspace/read", { path: filePath, project_id: pid });
-      setCode(res.content);
-      setSavedCode(res.content);
-      setCodeState("saved");
-      if (res.language?.language && LANGUAGES.includes(res.language.language)) {
-        setSelectedLang(res.language.language);
+      // Save current open tab's unsaved buffer before switching
+      if (activeFilePath && activeFilePath !== filePath) {
+        setTabBuffers((prev) => ({
+          ...prev,
+          [activeFilePath]: { content: code, saved: savedCode },
+        }));
       }
-    } catch (err: any) {
-      toast.error(err.message || `Failed to read ${filePath}`);
-    }
-  };
+
+      setActiveFilePath(filePath);
+      setManualLangOverride(null);
+      setOpenTabs((prev) => (prev.some((t) => t.path === filePath) ? prev : [...prev, { path: filePath, isModified: false }]));
+
+      const cached = !forceReload ? tabBuffers[filePath] : undefined;
+      if (cached && cached.content !== cached.saved) {
+        setCode(cached.content);
+        setSavedCode(cached.saved);
+        setCodeState("unsaved");
+        setDetectedSpec(detectFileLanguage(filePath, cached.content));
+        loadRunConfig(pid, filePath);
+        return;
+      }
+
+      try {
+        const res = await api.post("/api/workspace/read", { path: filePath, project_id: pid });
+        const content = res.content ?? "";
+        setCode(content);
+        setSavedCode(content);
+        setTabBuffers((prev) => ({ ...prev, [filePath]: { content, saved: content } }));
+        setCodeState("saved");
+        const detected = res.language?.id
+          ? getLanguageSpecById(res.language.id)
+          : detectFileLanguage(filePath, content);
+        setDetectedSpec(detected);
+        loadRunConfig(pid, filePath);
+      } catch (err: any) {
+        toast.error(err.message || `Failed to read ${filePath}`);
+      }
+    },
+    [projectId, activeFilePath, code, savedCode, tabBuffers, loadRunConfig]
+  );
+
+  const switchProject = useCallback(
+    async (pid: number) => {
+      setProjectId(pid);
+      setOpenTabs([]);
+      setTabBuffers({});
+      setActiveFilePath("");
+      setCode("");
+      setSavedCode("");
+      setPreviewUrl(null);
+      setExecResult(null);
+      setStaticResult(null);
+      setLiveSession(null);
+      setProblems([]);
+      setCompilerLogs([]);
+      setDebugConsoleLines([]);
+      setSearchResults(null);
+      setManualLangOverride(null);
+
+      const files = await loadTree(pid);
+      const firstFile = files.find((f) => !f.is_dir);
+      if (firstFile) {
+        await openFile(firstFile.path, pid, true);
+      } else {
+        await loadRunConfig(pid, "");
+      }
+    },
+    [loadTree, openFile, loadRunConfig]
+  );
+
+  useEffect(() => {
+    const init = async () => {
+      try {
+        const list = await api.get<ProjectItem[]>("/api/projects");
+        setProjects(list);
+        const paramId = initialProjectParam ? Number(initialProjectParam) : null;
+        const chosen = paramId && list.some((p) => p.id === paramId) ? paramId : list[0]?.id ?? null;
+        if (chosen !== null) {
+          await switchProject(chosen);
+        }
+      } catch (err: any) {
+        toast.error(err.message || "Failed to load projects");
+      }
+    };
+    init();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleCloseTab = (pathToClose: string, e: React.MouseEvent) => {
     e.stopPropagation();
     const remaining = openTabs.filter((t) => t.path !== pathToClose);
     setOpenTabs(remaining);
+    setTabBuffers((prev) => {
+      const copy = { ...prev };
+      delete copy[pathToClose];
+      return copy;
+    });
     if (activeFilePath === pathToClose) {
       if (remaining.length > 0) {
         openFile(remaining[remaining.length - 1].path);
@@ -265,6 +313,7 @@ function CodingIdeInner() {
         setActiveFilePath("");
         setCode("");
         setSavedCode("");
+        loadRunConfig(projectId, "");
       }
     }
   };
@@ -273,37 +322,320 @@ function CodingIdeInner() {
     setCode(val);
     const modified = val !== savedCode;
     setCodeState(modified ? "unsaved" : "saved");
-    setOpenTabs((prev) =>
-      prev.map((t) => (t.path === activeFilePath ? { ...t, isModified: modified } : t))
-    );
+    setOpenTabs((prev) => prev.map((t) => (t.path === activeFilePath ? { ...t, isModified: modified } : t)));
+    if (activeFilePath) {
+      setTabBuffers((prev) => ({ ...prev, [activeFilePath]: { content: val, saved: savedCode } }));
+      if (!manualLangOverride) {
+        setDetectedSpec(detectFileLanguage(activeFilePath, val));
+      }
+    }
   };
 
-  const handleSave = async () => {
-    if (!activeFilePath || projectId === null) return;
+  const handleSave = async (targetPathOverride?: string): Promise<boolean> => {
+    const savePath = targetPathOverride || activeFilePath;
+    if (!savePath || projectId === null) return false;
     setIsSaving(true);
     try {
       const res = await api.post("/api/workspace/write", {
-        path: activeFilePath,
+        path: savePath,
         content: code,
         project_id: projectId,
       });
       setSavedCode(code);
-      setOpenTabs((prev) =>
-        prev.map((t) => (t.path === activeFilePath ? { ...t, isModified: false } : t))
-      );
+      setTabBuffers((prev) => ({ ...prev, [savePath]: { content: code, saved: code } }));
+      setOpenTabs((prev) => {
+        const exists = prev.some((t) => t.path === savePath);
+        const updated = exists ? prev : [...prev, { path: savePath, isModified: false }];
+        return updated.map((t) => (t.path === savePath ? { ...t, isModified: false } : t));
+      });
+      if (targetPathOverride) {
+        setActiveFilePath(savePath);
+        await loadTree(projectId);
+      }
       if (res.static_check) {
         setStaticResult(res.static_check);
-        setCodeState(res.static_check.valid ? "static_valid" : "unsaved");
+        if (res.static_check.valid) {
+          setCodeState("static_valid");
+          setProblems((prev) => prev.filter((p) => p.file !== savePath));
+        } else {
+          setCodeState("unsaved");
+          setProblems([
+            {
+              file: savePath,
+              line: res.static_check.line || 1,
+              column: 1,
+              severity: "error",
+              message: res.static_check.details,
+              source: "static",
+            },
+          ]);
+        }
       } else {
         setCodeState("saved");
       }
-      await loadProjectMeta();
-      toast.success(`Saved ${activeFilePath}`);
+
+      // Auto-refresh HTML preview if already open
+      if (previewUrl) {
+        setPreviewRefreshKey((k) => k + 1);
+      }
+
+      toast.success(`Saved ${savePath}`);
+      return true;
     } catch (err: any) {
       toast.error(err.message || "Save failed");
+      return false;
     } finally {
       setIsSaving(false);
     }
+  };
+
+  const handleSaveAs = async () => {
+    if (!activeFilePath || projectId === null) return;
+    const nextPath = prompt("Save file as (relative path in project):", activeFilePath);
+    if (!nextPath || !nextPath.trim()) return;
+    await handleSave(nextPath.trim());
+  };
+
+  const openHtmlPreview = async (entryOverride?: string) => {
+    if (projectId === null) return;
+    if (code !== savedCode) await handleSave();
+    const targetEntry = entryOverride || runConfig?.html_entry || "index.html";
+    try {
+      const res = await api.post("/api/workspace/preview-token", {
+        project_id: projectId,
+        entry_file: targetEntry,
+      });
+      const baseUrl = api.getBaseUrl();
+      setPreviewEntryFile(res.entry_file);
+      setPreviewUrl(`${baseUrl}${res.preview_path}`);
+      setPreviewRefreshKey((k) => k + 1);
+      setCodeState("preview_live");
+      setCompilerLogs((prev) => [
+        ...prev,
+        {
+          timestamp: new Date().toISOString().slice(11, 19) + "Z",
+          stage: "preview",
+          level: "info",
+          message: `Live HTML preview started for ${res.entry_file}`,
+        },
+      ]);
+    } catch (err: any) {
+      toast.error(err.message || "Failed to start HTML preview");
+    }
+  };
+
+  const handleBuildOrRun = async (buildOnly = false, npmScriptOverride?: string) => {
+    if (projectId === null) return;
+    if (!npmScriptOverride && !activeFilePath) {
+      toast.error("Open a file or select an npm script first.");
+      return;
+    }
+    if (activeFilePath && code !== savedCode) {
+      await handleSave();
+    }
+
+    // Scenario A / CSS preview detection when Run (not Build) on HTML or CSS
+    if (!buildOnly && !npmScriptOverride && (effectiveSpec.id === "html" || effectiveSpec.id === "css")) {
+      const entry =
+        effectiveSpec.id === "html" ? activeFilePath : runConfig?.html_entry;
+      if (entry) {
+        await openHtmlPreview(entry);
+        return;
+      }
+      toast.error("No HTML entry file found in project to preview this stylesheet.");
+      return;
+    }
+
+    setIsRunning(true);
+    setStaticResult(null);
+    setProblems([]);
+
+    if (buildOnly || effectiveSpec.id === "sql") {
+      setBottomTab("output");
+      try {
+        const endpoint = buildOnly ? "/api/workspace/build" : "/api/workspace/run";
+        const res = await api.post(endpoint, {
+          project_id: projectId,
+          file_path: npmScriptOverride ? undefined : activeFilePath,
+          language: npmScriptOverride ? undefined : effectiveSpec.id,
+          npm_script: npmScriptOverride || undefined,
+          build_only: buildOnly,
+          timeout_seconds: 30,
+        });
+
+        setActiveRunId(res.run_id || null);
+        setExecResult(res);
+        if (Array.isArray(res.compiler_logs)) {
+          setCompilerLogs((prev) => [...prev.slice(-40), ...res.compiler_logs]);
+        }
+        if (Array.isArray(res.problems)) {
+          setProblems(res.problems);
+          if (res.problems.length > 0 && res.status !== "SUCCESS") {
+            setBottomTab("problems");
+          }
+        }
+        if (res.status === "SUCCESS") setCodeState("executed_ok");
+        else if (res.status === "DISABLED") setCodeState("disabled");
+        else setCodeState("executed_fail");
+      } catch (err: any) {
+        toast.error(err.message || "Build failed");
+        setCodeState("executed_fail");
+      } finally {
+        setIsRunning(false);
+        setActiveRunId(null);
+        loadRunConfig(projectId, activeFilePath);
+      }
+      return;
+    }
+
+    // Live interactive execution (persistent stdin / stdout / stderr)
+    execStreamAbortRef.current?.abort();
+    const streamCtrl = new AbortController();
+    execStreamAbortRef.current = streamCtrl;
+
+    try {
+      const startRes = await api.post("/api/workspace/exec/start", {
+        project_id: projectId,
+        file_path: npmScriptOverride ? undefined : activeFilePath,
+        language: npmScriptOverride ? undefined : effectiveSpec.id,
+        npm_script: npmScriptOverride || undefined,
+        timeout_seconds: 180,
+      });
+
+      if (Array.isArray(startRes.compiler_logs)) {
+        setCompilerLogs((prev) => [...prev.slice(-40), ...startRes.compiler_logs]);
+      }
+      if (Array.isArray(startRes.problems) && startRes.problems.length > 0) {
+        setProblems(startRes.problems);
+      }
+
+      if (startRes.status !== "RUNNING") {
+        setExecResult(startRes);
+        if (startRes.status === "PREVIEW_READY") {
+          await openHtmlPreview(startRes.html_entry || activeFilePath);
+        } else if (startRes.status === "COMPILATION_ERROR") {
+          setCodeState("executed_fail");
+          setBottomTab("problems");
+        } else if (startRes.status === "DISABLED") {
+          setCodeState("disabled");
+          setBottomTab("output");
+        } else if (startRes.status === "MISSING_TOOLCHAIN") {
+          setCodeState("executed_fail");
+          setBottomTab("output");
+          toast.error(startRes.stderr || "Required compiler/runtime not installed");
+        } else {
+          setCodeState(startRes.status === "SUCCESS" ? "executed_ok" : "executed_fail");
+          setBottomTab("output");
+        }
+        setIsRunning(false);
+        return;
+      }
+
+      const sessionId = startRes.session_id;
+      setActiveRunId(sessionId);
+      setLiveSession({
+        sessionId,
+        filePath: startRes.file_path || activeFilePath,
+        language: startRes.language || effectiveSpec.label,
+        status: "RUNNING",
+        exitCode: null,
+        chunks: [],
+      });
+      setBottomTab("terminal");
+
+      let accStdout = "";
+      let accStderr = "";
+
+      await api.streamSSE(
+        `/api/workspace/exec/${sessionId}/stream?since=0`,
+        undefined,
+        {
+          signal: streamCtrl.signal,
+          onEvent: (ev: any) => {
+            if (ev.type === "chunk") {
+              if (ev.stream === "stdout") accStdout += ev.text || "";
+              if (ev.stream === "stderr") accStderr += ev.text || "";
+              setLiveSession((prev) => {
+                if (!prev || prev.sessionId !== sessionId) return prev;
+                if (prev.chunks.some((c) => c.seq === ev.seq)) return prev;
+                return {
+                  ...prev,
+                  chunks: [...prev.chunks, { seq: ev.seq, stream: ev.stream, text: ev.text || "" }],
+                };
+              });
+            } else if (ev.type === "exit") {
+              const exitStatus = ev.status || (ev.exit_code === 0 ? "SUCCESS" : "FAILED");
+              setLiveSession((prev) =>
+                prev && prev.sessionId === sessionId
+                  ? { ...prev, status: exitStatus, exitCode: ev.exit_code ?? null, durationMs: ev.duration_ms }
+                  : prev
+              );
+              setExecResult({
+                session_id: sessionId,
+                status: exitStatus,
+                compiler_used: startRes.compiler_used,
+                execution_mode: startRes.execution_mode,
+                exit_code: ev.exit_code ?? null,
+                duration_ms: ev.duration_ms,
+                stdout: accStdout,
+                stderr: accStderr,
+              });
+              if (Array.isArray(ev.compiler_logs)) {
+                setCompilerLogs((prev) => [...prev.slice(-40), ...ev.compiler_logs]);
+              }
+              if (Array.isArray(ev.problems) && ev.problems.length > 0) {
+                setProblems(ev.problems);
+              }
+              setCodeState(exitStatus === "SUCCESS" ? "executed_ok" : "executed_fail");
+            }
+          },
+          onDone: () => {
+            setIsRunning(false);
+            setActiveRunId(null);
+            loadRunConfig(projectId, activeFilePath);
+          },
+          onError: (err) => {
+            setIsRunning(false);
+            setActiveRunId(null);
+            toast.error(err.message || "Execution stream interrupted");
+          },
+        },
+        undefined,
+        undefined,
+        undefined,
+        "GET"
+      );
+    } catch (err: any) {
+      toast.error(err.message || "Execution failed");
+      setCodeState("executed_fail");
+      setIsRunning(false);
+      setActiveRunId(null);
+    }
+  };
+
+  const handleSendStdin = async (inputText: string, eof = false) => {
+    if (!liveSession || liveSession.status !== "RUNNING") return;
+    try {
+      await api.post(`/api/workspace/exec/${liveSession.sessionId}/input`, {
+        data: inputText,
+        append_newline: !eof,
+        eof,
+      });
+    } catch (err: any) {
+      toast.error(err.message || "Failed to deliver stdin");
+    }
+  };
+
+  const handleStopRun = async () => {
+    try {
+      if (liveSession && liveSession.status === "RUNNING") {
+        await api.post(`/api/workspace/exec/${liveSession.sessionId}/stop`, {});
+      } else {
+        await api.post("/api/workspace/stop", { run_id: activeRunId });
+      }
+      toast.success("Stop signal sent");
+    } catch { }
+    setIsRunning(false);
   };
 
   const handleStaticCheck = async () => {
@@ -315,34 +647,27 @@ function CodingIdeInner() {
         project_id: projectId,
       });
       setStaticResult(res);
+      setExecResult(null);
       setCodeState(res.valid ? "static_valid" : "unsaved");
-      setBottomTab("execution");
-      if (res.valid) toast.success(res.details);
-      else toast.error(res.details);
+      setBottomTab(res.valid ? "output" : "problems");
+      if (!res.valid) {
+        setProblems([
+          {
+            file: activeFilePath,
+            line: res.line || 1,
+            column: 1,
+            severity: "error",
+            message: res.details,
+            source: "static",
+          },
+        ]);
+        toast.error(res.details);
+      } else {
+        setProblems([]);
+        toast.success(res.details);
+      }
     } catch (err: any) {
       toast.error(err.message || "Static check failed");
-    }
-  };
-
-  const handleRunInSandbox = async () => {
-    if (!activeFilePath || projectId === null) return;
-    if (code !== savedCode) await handleSave();
-    setIsRunning(true);
-    setBottomTab("execution");
-    try {
-      const res = await api.post("/api/workspace/run-command", {
-        file_path: activeFilePath,
-        language: selectedLang.toLowerCase(),
-        project_id: projectId,
-      });
-      setExecResult(res);
-      if (res.status === "SUCCESS") setCodeState("executed_ok");
-      else if (res.status === "DISABLED") setCodeState("sandbox_disabled");
-      else setCodeState("executed_fail");
-    } catch (err: any) {
-      toast.error(err.message || "Execution request failed");
-    } finally {
-      setIsRunning(false);
     }
   };
 
@@ -383,9 +708,9 @@ function CodingIdeInner() {
         project_id: projectId,
       });
       toast.success("Renamed");
-      await loadTree();
+      await loadTree(projectId);
       if (activeFilePath === oldPath) {
-        await openFile(newPath.trim());
+        await openFile(newPath.trim(), projectId, true);
       }
     } catch (err: any) {
       toast.error(err.message || "Rename failed");
@@ -397,7 +722,7 @@ function CodingIdeInner() {
     try {
       const res = await api.post("/api/workspace/duplicate", { path, project_id: projectId });
       toast.success(`Duplicated -> ${res.duplicate}`);
-      await loadTree();
+      await loadTree(projectId);
     } catch (err: any) {
       toast.error(err.message || "Duplicate failed");
     }
@@ -427,7 +752,7 @@ function CodingIdeInner() {
         setActiveFilePath("");
         setCode("");
       }
-      await loadTree();
+      await loadTree(projectId);
     } catch (err: any) {
       toast.error(err.message || "Delete failed");
     } finally {
@@ -437,16 +762,20 @@ function CodingIdeInner() {
 
   const handleRunDebug = async () => {
     if (projectId === null) return;
-    const outputLog = execResult?.stderr || staticResult?.details || assistantNotes || "";
+    const outputLog =
+      execResult?.stderr ||
+      problems.map((p) => `${p.file || activeFilePath}:${p.line}: ${p.message}`).join("\n") ||
+      staticResult?.details ||
+      "";
     try {
       const proposal = await api.post("/api/workspace/debug", {
         project_id: projectId,
-        prompt: assistantNotes.trim() || `Debug ${activeFilePath || "project"}`,
+        prompt: `Debug ${activeFilePath || "project"}`,
         output: outputLog,
         target_file: activeFilePath || null,
       });
       setDebugProposal(proposal);
-      setBottomTab("diagnostics");
+      setBottomTab("debug");
       if (proposal.proposed_code) {
         setIsDiffOpen(true);
       } else {
@@ -469,8 +798,7 @@ function CodingIdeInner() {
       });
       toast.success(res.status === "SUCCESS" ? "Patch applied & checked" : "Patch applied with warnings");
       setIsDiffOpen(false);
-      await openFile(debugProposal.target_file);
-      await loadProjectMeta();
+      await openFile(debugProposal.target_file, projectId, true);
     } catch (err: any) {
       toast.error(err.message || "Failed to apply fix");
     } finally {
@@ -486,71 +814,78 @@ function CodingIdeInner() {
         project_id: projectId,
       });
       toast.success(res.message);
-      await openFile(activeFilePath);
+      await openFile(activeFilePath, projectId, true);
     } catch (err: any) {
       toast.error(err.message || "No backup found");
     }
   };
 
-  const handleRunCodeAction = async () => {
-    const payloadCode = code.trim() || assistantNotes.trim();
-    if (!payloadCode || isAiStreaming) {
-      toast.error("Provide code in the editor or instructions in the prompt box.");
+  const handleInsertAiCode = (snippet: string) => {
+    if (!activeFilePath) {
+      toast.error("Open a file first to insert code.");
       return;
     }
-
-    setIsAiStreaming(true);
-    setAiResponse("");
-    setAiVerification(null);
-    const controller = new AbortController();
-    aiAbortRef.current = controller;
-
-    let acc = "";
-    await api.streamSSE(
-      "/api/chat/code/stream",
-      {
-        language: selectedLang,
-        action: selectedAction,
-        code: payloadCode,
-        target_language: selectedAction === "Convert" ? targetConvertLang : undefined,
-        instructions: assistantNotes.trim() || undefined,
-        double_verify: doubleVerify,
-        project_id: projectId,
-      },
-      {
-        signal: controller.signal,
-        onChunk: (chunk) => {
-          acc += chunk;
-          setAiResponse(acc);
-        },
-        onEvent: (ev) => {
-          if (ev.verification) setAiVerification(ev.verification);
-        },
-        onDone: () => {
-          setIsAiStreaming(false);
-          aiAbortRef.current = null;
-        },
-        onError: (err) => {
-          setIsAiStreaming(false);
-          aiAbortRef.current = null;
-          toast.error(err.message);
-        },
-      }
-    );
+    editorRef.current?.insertAtCursor(snippet);
+    toast.success("Inserted into editor");
   };
 
-  const applyGeneratedCodeToEditor = () => {
-    const match = aiResponse.match(/```(?:\w+)?\n([\s\S]*?)```/);
-    if (!match) {
-      toast.error("No code block found in AI response.");
+  const handleCreateFileFromAi = async (suggestedPath: string, newContent: string) => {
+    if (projectId === null) return;
+    const chosen = prompt("Create new file in workspace:", suggestedPath || "new_file.txt");
+    if (!chosen || !chosen.trim()) return;
+    try {
+      await api.post("/api/workspace/write", {
+        path: chosen.trim(),
+        content: newContent,
+        project_id: projectId,
+      });
+      toast.success(`Created ${chosen.trim()}`);
+      await loadTree(projectId);
+      await openFile(chosen.trim(), projectId, true);
+    } catch (err: any) {
+      toast.error(err.message || "Failed to create file");
+    }
+  };
+
+  const handleReviewApplyDiffFromAi = async (targetFile: string, proposedCode: string, explanation?: string) => {
+    if (projectId === null) return;
+    const resolvedTarget = targetFile || activeFilePath;
+    if (!resolvedTarget) {
+      toast.error("No target file specified.");
       return;
     }
-    setCode(match[1]);
-    setCodeState("generated");
-    setOpenTabs((prev) =>
-      prev.map((t) => (t.path === activeFilePath ? { ...t, isModified: true } : t))
-    );
-    toast.success("Loaded generated code into editor (unsaved — click Save to persist)");
+
+    let orig = "";
+    if (resolvedTarget === activeFilePath) {
+      orig = code;
+    } else if (tabBuffers[resolvedTarget]) {
+      orig = tabBuffers[resolvedTarget].content;
+    } else {
+      try {
+        const res = await api.post("/api/workspace/read", { path: resolvedTarget, project_id: projectId });
+        orig = res.content ?? "";
+      } catch {
+        orig = "";
+      }
+    }
+
+    setDebugProposal({
+      target_file: resolvedTarget,
+      original_code: orig,
+      proposed_code: proposedCode,
+      explanation: explanation || `Review proposed changes for ${resolvedTarget}`,
+    });
+    setIsDiffOpen(true);
+  };
+
+  const triggerAiErrorAction = (fixMode: boolean) => {
+    setShowAssistant(true);
+    const promptText = fixMode
+      ? `Fix this error in ${activeFilePath || "the active file"} and provide the complete corrected file so I can review the diff.`
+      : `Explain the current compiler/runtime error in plain language and why it occurred.`;
+    setTimeout(() => {
+      aiChatRef.current?.sendPrompt(promptText, "debug");
+    }, 50);
   };
 
   const treeNodes = useMemo(() => buildHierarchy(fileTree), [fileTree]);
@@ -593,19 +928,21 @@ function CodingIdeInner() {
       }
 
       const isActive = activeFilePath === node.path;
+      const spec = detectFileLanguage(node.path);
       return (
         <div
           key={node.path}
           onClick={() => openFile(node.path)}
-          style={{ paddingLeft: `${22 + depth * 12}px` }}
-          className={`group flex items-center justify-between py-1.5 pr-2 rounded cursor-pointer text-xs ${
-            isActive
+          style={{ paddingLeft: `${18 + depth * 12}px` }}
+          className={`group flex items-center justify-between py-1.5 pr-2 rounded cursor-pointer text-xs ${isActive
               ? "bg-blue-600/15 text-[var(--text-primary)]"
               : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-          }`}
+            }`}
         >
           <div className="flex items-center gap-1.5 min-w-0">
-            <FileCode2 className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+            <span className={`font-mono text-[9px] font-bold w-7 shrink-0 ${spec.colorClass}`}>
+              {spec.shortTag}
+            </span>
             <span className="truncate font-mono">{node.name}</span>
           </div>
           <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
@@ -660,16 +997,24 @@ function CodingIdeInner() {
 
   const codeStateBadge: Record<string, { label: string; cls: string }> = {
     saved: { label: "Saved", cls: "bg-emerald-500/10 text-emerald-400 border-emerald-500/25" },
-    unsaved: { label: "Unsaved Edits", cls: "bg-amber-500/10 text-amber-400 border-amber-500/25" },
-    generated: { label: "Generated (Unsaved)", cls: "bg-blue-500/10 text-blue-400 border-blue-500/25" },
-    static_valid: { label: "Static Check Passed", cls: "bg-emerald-500/10 text-emerald-400 border-emerald-500/25" },
-    executed_ok: { label: "Executed OK", cls: "bg-emerald-500/10 text-emerald-400 border-emerald-500/25" },
-    executed_fail: { label: "Execution Failed", cls: "bg-rose-500/10 text-rose-400 border-rose-500/25" },
-    sandbox_disabled: { label: "Sandbox Unavailable", cls: "bg-amber-500/10 text-amber-400 border-amber-500/25" },
+    unsaved: { label: "Unsaved", cls: "bg-amber-500/10 text-amber-400 border-amber-500/25" },
+    generated: { label: "AI Draft", cls: "bg-blue-500/10 text-blue-400 border-blue-500/25" },
+    static_valid: { label: "Valid", cls: "bg-emerald-500/10 text-emerald-400 border-emerald-500/25" },
+    executed_ok: { label: "Run OK", cls: "bg-emerald-500/10 text-emerald-400 border-emerald-500/25" },
+    executed_fail: { label: "Run Failed", cls: "bg-rose-500/10 text-rose-400 border-rose-500/25" },
+    preview_live: { label: "Preview Live", cls: "bg-emerald-500/10 text-emerald-400 border-emerald-500/25" },
+    disabled: { label: "Execution Disabled", cls: "bg-amber-500/10 text-amber-400 border-amber-500/25" },
   };
 
   const badge = codeStateBadge[codeState];
-  const lineCount = Math.max(1, code.split("\n").length);
+  const pkgScripts = runConfig?.package_scripts || {};
+  const npmScriptNames = Object.keys(pkgScripts);
+  const smartRunLabel =
+    effectiveSpec.id === "html" || effectiveSpec.id === "css"
+      ? "Preview"
+      : effectiveSpec.compiled
+        ? "Build & Run"
+        : "Run";
 
   return (
     <div className="flex flex-col h-[calc(100vh-3.25rem)] overflow-hidden bg-[var(--bg-canvas)]">
@@ -705,8 +1050,9 @@ function CodingIdeInner() {
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            onClick={handleSave}
+            onClick={() => handleSave()}
             disabled={!activeFilePath || isSaving}
+            title="Save (Ctrl+S)"
             className="px-2.5 py-1.5 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
           >
             <Save className="w-3.5 h-3.5 text-blue-400" />
@@ -715,31 +1061,118 @@ function CodingIdeInner() {
 
           <button
             type="button"
-            onClick={handleStaticCheck}
+            onClick={handleSaveAs}
             disabled={!activeFilePath}
-            className="px-2.5 py-1.5 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
+            title="Save As..."
+            className="p-1.5 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-secondary)] disabled:opacity-40"
           >
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Validate Syntax</span>
+            <FilePlus2 className="w-3.5 h-3.5" />
           </button>
 
           <button
             type="button"
-            onClick={handleRunInSandbox}
-            disabled={!activeFilePath || isRunning}
-            className="px-2.5 py-1.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
+            onClick={() => editorRef.current?.openFind()}
+            disabled={!activeFilePath}
+            title="Find & Replace (Ctrl+F / Ctrl+H)"
+            className="p-1.5 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-secondary)] disabled:opacity-40"
           >
-            {isRunning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-            <span>Run Sandbox</span>
+            <Search className="w-3.5 h-3.5" />
           </button>
+
+          <button
+            type="button"
+            onClick={handleStaticCheck}
+            disabled={!activeFilePath}
+            title="Static Syntax Check"
+            className="px-2.5 py-1.5 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="hidden sm:inline">Check</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleBuildOrRun(true)}
+            disabled={!activeFilePath || isRunning}
+            title="Build / Compile Only (Ctrl+Shift+B)"
+            className="px-2.5 py-1.5 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <Hammer className="w-3.5 h-3.5 text-sky-400" />
+            <span>Build</span>
+          </button>
+
+          {isRunning ? (
+            <button
+              type="button"
+              onClick={handleStopRun}
+              className="px-3 py-1.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium flex items-center gap-1.5"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+              <span>Stop</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => handleBuildOrRun(false)}
+              disabled={!activeFilePath && npmScriptNames.length === 0}
+              title="Intelligent Run (Ctrl+Shift+R)"
+              className="px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
+            >
+              {effectiveSpec.id === "html" || effectiveSpec.id === "css" ? (
+                <Globe className="w-3.5 h-3.5" />
+              ) : (
+                <Play className="w-3.5 h-3.5 fill-current" />
+              )}
+              <span>{smartRunLabel}</span>
+            </button>
+          )}
+
+          {npmScriptNames.length > 0 && (
+            <div className="flex items-center gap-1">
+              <select
+                value={selectedNpmScript}
+                onChange={(e) => setSelectedNpmScript(e.target.value)}
+                className="px-2 py-1 rounded-md text-xs font-mono orion-input"
+                title="package.json script"
+              >
+                {npmScriptNames.map((sc) => (
+                  <option key={sc} value={sc}>
+                    npm: {sc}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => handleBuildOrRun(false, selectedNpmScript)}
+                disabled={isRunning || !selectedNpmScript}
+                title="Run selected npm script"
+                className="p-1.5 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-emerald-400 disabled:opacity-40"
+              >
+                <Play className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {runConfig?.html_entry && (
+            <button
+              type="button"
+              onClick={() => openHtmlPreview(runConfig.html_entry)}
+              title={`Preview ${runConfig.html_entry}`}
+              className="px-2 py-1.5 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs font-medium flex items-center gap-1 text-emerald-400"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">Preview</span>
+            </button>
+          )}
 
           <button
             type="button"
             onClick={handleRunDebug}
+            title="AI 8-Step Debugger"
             className="px-2.5 py-1.5 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs font-medium flex items-center gap-1.5"
           >
             <Wrench className="w-3.5 h-3.5 text-amber-400" />
-            <span>Debug</span>
+            <span className="hidden sm:inline">Debug</span>
           </button>
 
           <button
@@ -767,22 +1200,35 @@ function CodingIdeInner() {
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* Left Explorer */}
         {showExplorer && (
-          <aside className="w-56 md:w-60 shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col">
+          <aside className="w-48 lg:w-52 shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col">
             <div className="px-3 py-2 border-b border-[var(--border-subtle)] flex items-center justify-between">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                 Explorer
               </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setAddModalTab("new_file");
-                  setIsAddModalOpen(true);
-                }}
-                className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
-                title="Add file or folder"
-              >
-                <Plus className="w-3.5 h-3.5" />
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddModalTab("import_project");
+                    setIsAddModalOpen(true);
+                  }}
+                  className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+                  title="Import project folder or ZIP"
+                >
+                  <FolderUp className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddModalTab("new_file");
+                    setIsAddModalOpen(true);
+                  }}
+                  className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+                  title="New file / folder / upload"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
 
             <form onSubmit={handleSearch} className="p-2 border-b border-[var(--border-subtle)]">
@@ -830,364 +1276,183 @@ function CodingIdeInner() {
           </aside>
         )}
 
-        {/* Center Editor + Bottom Output */}
+        {/* Center Editor + Split Preview + Bottom 5-Tab Panel */}
         <div className="flex-1 flex flex-col min-w-0">
           {/* Open File Tabs */}
           <div className="h-9 bg-[var(--bg-elevated)] border-b border-[var(--border-subtle)] flex items-center overflow-x-auto shrink-0">
-            {openTabs.map((tab) => (
-              <div
-                key={tab.path}
-                onClick={() => openFile(tab.path)}
-                className={`h-full px-3 flex items-center gap-2 text-xs font-mono cursor-pointer border-r border-[var(--border-subtle)] shrink-0 ${
-                  activeFilePath === tab.path
-                    ? "bg-[var(--bg-canvas)] text-[var(--text-primary)] border-t-2 border-t-blue-500"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                }`}
-              >
-                <span>{tab.path.split("/").pop()}</span>
-                {tab.isModified && <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />}
-                <button
-                  type="button"
-                  onClick={(e) => handleCloseTab(tab.path, e)}
-                  className="p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+            {openTabs.map((tab) => {
+              const tabSpec = detectFileLanguage(tab.path);
+              return (
+                <div
+                  key={tab.path}
+                  onClick={() => openFile(tab.path)}
+                  className={`h-full px-3 flex items-center gap-2 text-xs font-mono cursor-pointer border-r border-[var(--border-subtle)] shrink-0 ${activeFilePath === tab.path
+                      ? "bg-[var(--bg-canvas)] text-[var(--text-primary)] border-t-2 border-t-blue-500"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                    }`}
                 >
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
-            ))}
-          </div>
-
-          {/* Code Editor */}
-          <div className="flex-1 flex min-h-0 bg-[#0b0e14] overflow-hidden">
-            <div className="w-11 py-3 bg-[#0d1117] border-r border-[var(--border-subtle)] text-right pr-2.5 font-mono text-xs text-[#6e7681] select-none overflow-hidden">
-              {Array.from({ length: Math.min(lineCount, 300) }, (_, i) => (
-                <div key={i + 1} className="leading-6">
-                  {i + 1}
+                  <span className={`text-[9px] font-bold ${tabSpec.colorClass}`}>{tabSpec.shortTag}</span>
+                  <span>{tab.path.split("/").pop()}</span>
+                  {tab.isModified && <span className="w-1.5 h-1.5 rounded-full bg-amber-400" title="Unsaved changes" />}
+                  <button
+                    type="button"
+                    onClick={(e) => handleCloseTab(tab.path, e)}
+                    className="p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
                 </div>
-              ))}
-            </div>
-            <textarea
-              value={code}
-              onChange={(e) => handleEditorChange(e.target.value)}
-              onKeyDown={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-                  e.preventDefault();
-                  handleSave();
-                }
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => {
+                setAddModalTab("new_file");
+                setIsAddModalOpen(true);
               }}
-              spellCheck={false}
-              placeholder={activeFilePath ? "" : "Select or create a file to start coding..."}
-              className="flex-1 p-3 bg-[#0b0e14] text-[#e6edf3] font-mono text-xs leading-6 focus:outline-none resize-none overflow-auto"
+              title="Create New File"
+              className="h-full px-2.5 flex items-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* Monaco Code Editor + Optional Live HTML Preview */}
+          <div className="flex-1 flex min-h-0 overflow-hidden">
+            <MonacoCodeEditor
+              ref={editorRef}
+              filePath={activeFilePath}
+              value={code}
+              language={effectiveSpec.monaco}
+              problems={problems}
+              onChange={handleEditorChange}
+              onSave={() => handleSave()}
+              onRun={() => handleBuildOrRun(false)}
+              onBuild={() => handleBuildOrRun(true)}
+              onCursorChange={(line, column) => setCursorPos({ line, column })}
+              onSelectionChange={setSelection}
             />
+
+            {previewUrl && (
+              <HtmlPreviewPane
+                previewUrl={previewUrl}
+                entryFile={previewEntryFile}
+                refreshKey={previewRefreshKey}
+                onRefresh={() => setPreviewRefreshKey((k) => k + 1)}
+                onClose={() => {
+                  setPreviewUrl(null);
+                  setCodeState("saved");
+                }}
+                onRuntimeError={(err) => {
+                  setDebugConsoleLines((prev) => [
+                    ...prev.slice(-29),
+                    `[${err.source}] Ln ${err.line}: ${err.message}`,
+                  ]);
+                  setProblems((prev) => [
+                    ...prev.slice(-29),
+                    {
+                      file: previewEntryFile,
+                      line: err.line,
+                      column: err.column,
+                      severity: "error",
+                      message: err.message,
+                      source: err.source,
+                    },
+                  ]);
+                }}
+              />
+            )}
           </div>
 
-          {/* Bottom Execution / Diagnostics Panel */}
-          <div className="h-52 shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col">
-            <div className="h-9 px-3 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] flex items-center gap-4 text-xs">
-              {[
-                { id: "execution", label: "Execution & Sandbox" },
-                { id: "diagnostics", label: "Diagnostics" },
-                { id: "tools", label: "Languages & Tools" },
-                { id: "changes", label: "Change Log" },
-              ].map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setBottomTab(tab.id as any)}
-                  className={`h-full border-b-2 font-medium transition-colors ${
-                    bottomTab === tab.id
-                      ? "border-blue-500 text-blue-400"
-                      : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
+          {/* Editor Status Bar (Ln/Col + Language Detection & Manual Override + Execution Policy) */}
+          <div className="h-6 px-3 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[11px] font-mono text-[var(--text-muted)] flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-3 truncate">
+              <span>{activeFilePath || "No file selected"}</span>
+              <span>
+                Ln {cursorPos.line}, Col {cursorPos.column}
+              </span>
+              <span>UTF-8</span>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-3 text-xs space-y-2.5">
-              {bottomTab === "execution" && (
-                <>
-                  {sandboxStatus && !sandboxStatus.execution_enabled && (
-                    <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-300 flex items-start gap-2">
-                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                      <div>
-                        <div className="font-semibold">Isolated Sandbox Execution Disabled</div>
-                        <div className="text-[11px] opacity-90">{sandboxStatus.reason}</div>
-                      </div>
-                    </div>
-                  )}
-
-                  {staticResult && (
-                    <div
-                      className={`p-2.5 rounded-lg border ${
-                        staticResult.valid
-                          ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-300"
-                          : "bg-rose-500/10 border-rose-500/25 text-rose-300"
-                      }`}
-                    >
-                      <span className="font-semibold">[{staticResult.status}]</span> {staticResult.details}
-                    </div>
-                  )}
-
-                  {execResult ? (
-                    <div className="space-y-2 font-mono">
-                      <div className="flex items-center gap-3">
-                        <span className="font-semibold">Status: {execResult.status}</span>
-                        {execResult.exit_code !== null && <span>Exit Code: {execResult.exit_code}</span>}
-                        <span>Time: {execResult.execution_time_seconds}s</span>
-                      </div>
-                      {execResult.stdout && (
-                        <div>
-                          <div className="text-[11px] text-emerald-400 mb-1">STDOUT</div>
-                          <pre className="p-2 rounded bg-[#0b0e14] border border-[var(--border-subtle)] text-[#e6edf3] overflow-x-auto">
-                            {execResult.stdout}
-                          </pre>
-                        </div>
-                      )}
-                      {execResult.stderr && (
-                        <div>
-                          <div className="text-[11px] text-rose-400 mb-1">STDERR</div>
-                          <pre className="p-2 rounded bg-[#0b0e14] border border-rose-500/30 text-rose-300 overflow-x-auto">
-                            {execResult.stderr}
-                          </pre>
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    !staticResult && (
-                      <div className="text-[var(--text-muted)]">
-                        Click <strong>Validate Syntax</strong> for non-executing AST/syntax checks or{" "}
-                        <strong>Run Sandbox</strong> to execute in an isolated container.
-                      </div>
-                    )
-                  )}
-                </>
+            <div className="flex items-center gap-3 shrink-0">
+              {runConfig?.capability && (
+                <span className="hidden md:inline text-[10px] text-[var(--text-secondary)]">
+                  Runner: {runConfig.capability.mode}
+                </span>
               )}
-
-              {bottomTab === "diagnostics" && (
-                <div>
-                  {debugProposal ? (
-                    <div className="space-y-2">
-                      <div className="font-semibold text-[var(--text-primary)]">
-                        {debugProposal.classification?.category} ({debugProposal.classification?.severity})
-                      </div>
-                      <p className="text-[var(--text-secondary)]">{debugProposal.explanation}</p>
-                      {debugProposal.proposed_code && (
-                        <button
-                          type="button"
-                          onClick={() => setIsDiffOpen(true)}
-                          className="px-3 py-1.5 rounded bg-blue-600 text-white font-medium"
-                        >
-                          Review &amp; Apply Proposed Fix
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="text-[var(--text-muted)]">Click Debug in the toolbar to inspect issues.</div>
-                  )}
-                </div>
-              )}
-
-              {bottomTab === "tools" && (
-                <div className="space-y-2">
-                  <div className="text-[var(--text-secondary)]">
-                    Languages Detected:{" "}
-                    {systemLangInfo?.languages_detected
-                      ? Object.entries(systemLangInfo.languages_detected)
-                          .map(([k, v]) => `${k} (${v})`)
-                          .join(", ") || "None"
-                      : "—"}
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {systemLangInfo?.system_tools &&
-                      Object.entries(systemLangInfo.system_tools).map(([tool, ok]: any) => (
-                        <span
-                          key={tool}
-                          className={`px-2 py-0.5 rounded border font-mono text-[11px] ${
-                            ok
-                              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
-                              : "border-[var(--border-subtle)] text-[var(--text-muted)]"
-                          }`}
-                        >
-                          {tool}: {ok ? "ok" : "absent"}
-                        </span>
-                      ))}
-                  </div>
-                </div>
-              )}
-
-              {bottomTab === "changes" && (
-                <div className="space-y-1">
-                  {recentChanges.length === 0 ? (
-                    <div className="text-[var(--text-muted)]">No edits recorded in this session yet.</div>
-                  ) : (
-                    recentChanges.map((c, i) => (
-                      <div key={i} className="flex items-center justify-between py-1 border-b border-[var(--border-subtle)] font-mono">
-                        <span>
-                          <strong className="text-blue-400">{c.action}</strong> {c.path}
-                        </span>
-                        <span className="text-[var(--text-muted)]">{c.timestamp}</span>
-                      </div>
-                    ))
-                  )}
-                </div>
-              )}
+              <select
+                value={effectiveSpec.id}
+                onChange={(e) => setManualLangOverride(e.target.value)}
+                title="Detected language (click to override)"
+                className="bg-transparent text-[var(--text-primary)] font-sans text-[11px] outline-none cursor-pointer"
+              >
+                {ALL_LANGUAGE_SPECS.map((spec) => (
+                  <option key={spec.id} value={spec.id} className="bg-[#161b22] text-white">
+                    {spec.label}
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
+
+          {/* Bottom 5-Tab Development Panel */}
+          <IdeBottomPanel
+            activeTab={bottomTab}
+            onTabChange={setBottomTab}
+            projectId={projectId}
+            execResult={execResult}
+            staticResult={staticResult}
+            liveSession={liveSession}
+            onSendStdin={handleSendStdin}
+            onClearLiveSession={() => setLiveSession(null)}
+            isRunning={isRunning}
+            onStopRun={handleStopRun}
+            onClearOutput={() => {
+              setExecResult(null);
+              setStaticResult(null);
+              setProblems([]);
+              setCompilerLogs([]);
+              setDebugConsoleLines([]);
+            }}
+            problems={problems}
+            onJumpToProblem={async (prob) => {
+              if (prob.file && prob.file !== activeFilePath) {
+                await openFile(prob.file);
+              }
+              setTimeout(() => {
+                editorRef.current?.jumpTo(prob.line || 1, prob.column || 1);
+              }, 80);
+            }}
+            compilerLogs={compilerLogs}
+            toolchain={runConfig?.toolchain || {}}
+            debugConsoleLines={debugConsoleLines}
+            debugProposal={debugProposal}
+            onRunDebugger={handleRunDebug}
+            onOpenDiffModal={() => setIsDiffOpen(true)}
+            packageScripts={pkgScripts}
+            onRunNpmScript={(sc) => handleBuildOrRun(false, sc)}
+            onExplainError={() => triggerAiErrorAction(false)}
+            onFixWithAi={() => triggerAiErrorAction(true)}
+          />
         </div>
 
-        {/* Right AI Coding Assistant Panel */}
+        {/* Right Context-Aware Resizable AI Coding Assistant */}
         {showAssistant && (
-          <aside className="w-80 lg:w-96 shrink-0 border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col">
-            <div className="px-3.5 py-2.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
-              <div className="flex items-center gap-2 text-xs font-semibold">
-                <Sparkles className="w-4 h-4 text-blue-400" />
-                <span>AI Coding Assistant</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDoubleVerify((v) => !v)}
-                className={`px-2 py-0.5 rounded border text-[11px] flex items-center gap-1 ${
-                  doubleVerify
-                    ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-400"
-                    : "border-[var(--border-subtle)] text-[var(--text-muted)]"
-                }`}
-              >
-                <ShieldCheck className="w-3 h-3" />
-                <span>Verify</span>
-              </button>
-            </div>
-
-            <div className="p-3 border-b border-[var(--border-subtle)] space-y-2.5 text-xs">
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">Language</label>
-                  <select
-                    value={selectedLang}
-                    onChange={(e) => setSelectedLang(e.target.value)}
-                    className="w-full px-2.5 py-1.5 rounded-md text-xs orion-input"
-                  >
-                    {LANGUAGES.map((l) => (
-                      <option key={l} value={l}>
-                        {l}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">Action</label>
-                  <select
-                    value={selectedAction}
-                    onChange={(e) => setSelectedAction(e.target.value)}
-                    className="w-full px-2.5 py-1.5 rounded-md text-xs orion-input"
-                  >
-                    {CODE_ACTIONS.map((a) => (
-                      <option key={a} value={a}>
-                        {a}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              {selectedAction === "Convert" && (
-                <div>
-                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">Target Language</label>
-                  <select
-                    value={targetConvertLang}
-                    onChange={(e) => setTargetConvertLang(e.target.value)}
-                    className="w-full px-2.5 py-1.5 rounded-md text-xs orion-input"
-                  >
-                    {LANGUAGES.map((l) => (
-                      <option key={l} value={l}>
-                        {l}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <textarea
-                rows={2}
-                value={assistantNotes}
-                onChange={(e) => setAssistantNotes(e.target.value)}
-                placeholder="Optional instructions, spec, or error log..."
-                className="w-full px-2.5 py-1.5 rounded-md text-xs orion-input resize-none"
-              />
-
-              <div className="flex gap-2">
-                {isAiStreaming ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      aiAbortRef.current?.abort();
-                      setIsAiStreaming(false);
-                    }}
-                    className="flex-1 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-medium flex items-center justify-center gap-1.5"
-                  >
-                    <Square className="w-3.5 h-3.5" />
-                    <span>Stop</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={handleRunCodeAction}
-                    className="flex-1 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium"
-                  >
-                    Run {selectedAction}
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-3.5 space-y-3 text-xs">
-              {!aiResponse ? (
-                <div className="py-10 text-center text-[var(--text-muted)]">
-                  Select an action and click Run to analyze, generate, refactor, test, or convert code.
-                </div>
-              ) : (
-                <>
-                  <div className="orion-markdown">
-                    <ReactMarkdown>{aiResponse}</ReactMarkdown>
-                  </div>
-
-                  {aiVerification && (
-                    <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-1">
-                      <div className="font-semibold">
-                        Verification:{" "}
-                        {aiVerification.verified ? `Verified (${aiVerification.secondary_provider})` : "Single-Engine Only"}
-                      </div>
-                      <p className="text-[var(--text-secondary)]">{aiVerification.notes}</p>
-                    </div>
-                  )}
-
-                  {!isAiStreaming && (
-                    <div className="flex items-center gap-2 pt-2 border-t border-[var(--border-subtle)]">
-                      <button
-                        type="button"
-                        onClick={applyGeneratedCodeToEditor}
-                        className="flex-1 py-1.5 px-2.5 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] font-medium"
-                      >
-                        Load Code into Editor
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          navigator.clipboard.writeText(aiResponse);
-                          toast.success("Copied response");
-                        }}
-                        className="p-1.5 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-subtle)]"
-                        title="Copy output"
-                      >
-                        <Copy className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-          </aside>
+          <IdeAiChatPanel
+            ref={aiChatRef}
+            projectId={projectId}
+            activeFilePath={activeFilePath}
+            languageLabel={effectiveSpec.label}
+            code={code}
+            selection={selection}
+            cursorPos={cursorPos}
+            openTabs={openTabs.map((t) => t.path)}
+            execResult={execResult}
+            problems={problems}
+            onInsertCode={handleInsertAiCode}
+            onCreateNewFile={handleCreateFileFromAi}
+            onReviewApplyDiff={handleReviewApplyDiffFromAi}
+          />
         )}
       </div>
 
@@ -1195,8 +1460,8 @@ function CodingIdeInner() {
         isOpen={isAddModalOpen}
         onClose={() => setIsAddModalOpen(false)}
         onSuccess={async (created) => {
-          await loadTree();
-          if (created) await openFile(created);
+          await loadTree(projectId);
+          if (created) await openFile(created, projectId, true);
         }}
         projectId={projectId}
         initialTab={addModalTab}
