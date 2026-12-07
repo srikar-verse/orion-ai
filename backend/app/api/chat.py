@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from app.core.database import SessionLocal, get_db
 from app.core.security import get_current_user
-from app.models.models import User, ChatSession, ChatMessage, Document
+from app.models.models import User, ChatSession, ChatMessage, Document, AgentSettings
 from app.schemas.schemas import (
     ChatSessionCreate,
     ChatSessionResponse,
@@ -24,6 +24,15 @@ from app.services.usage_service import UsageService
 
 logger = logging.getLogger("orion.chat")
 router = APIRouter(prefix="/api/chat", tags=["chat"])
+
+
+def _get_user_preferred_provider(db: Session, user_id: int, override: Optional[str] = None) -> str:
+    if override and override.strip().lower() in ("auto", "gemini", "openai"):
+        return override.strip().lower()
+    cfg = db.query(AgentSettings).filter(AgentSettings.user_id == user_id).first()
+    if cfg and cfg.preferred_provider in ("auto", "gemini", "openai"):
+        return cfg.preferred_provider
+    return "auto"
 
 
 @router.post("/assistant/stream")
@@ -48,6 +57,7 @@ async def stream_assistant_response(
     project_id = payload.get("project_id")
     memory_block = ContextManager.build_context_prompt_block(db, current_user.id, project_id=project_id, query=message)
 
+    pref_provider = _get_user_preferred_provider(db, current_user.id, payload.get("preferred_provider"))
     UsageService.increment_chat(db, current_user.id)
 
     async def event_generator():
@@ -58,6 +68,7 @@ async def stream_assistant_response(
                 context_hints=context_hints,
                 user_tier=current_user.tier,
                 memory_context=memory_block,
+                preferred_provider=pref_provider,
             ):
                 yield chunk
         except Exception as exc:
@@ -255,6 +266,7 @@ async def stream_chat_response(
     else:
         history = [{"role": m.role, "content": m.content} for m in history_messages]
 
+    pref_provider = _get_user_preferred_provider(db, current_user.id)
     UsageService.increment_chat(db, current_user.id)
     user_tier = current_user.tier
 
@@ -271,6 +283,7 @@ async def stream_chat_response(
                 memory_context=memory_context,
                 user_tier=user_tier,
                 double_verify=payload.double_verify,
+                preferred_provider=pref_provider,
             ):
                 if chunk.startswith("data: "):
                     body = chunk[6:].strip()
@@ -331,6 +344,7 @@ async def stream_coding_response(
         )
 
     memory_context = ContextManager.build_context_prompt_block(db, current_user.id, project_id=project_id, query=code[:300])
+    pref_provider = _get_user_preferred_provider(db, current_user.id, payload.get("preferred_provider"))
     UsageService.increment_chat(db, current_user.id)
 
     async def code_generator():
@@ -343,6 +357,7 @@ async def stream_coding_response(
                 instructions=instructions,
                 double_verify=double_verify,
                 memory_context=memory_context,
+                preferred_provider=pref_provider,
             ):
                 yield chunk
         except Exception as exc:
@@ -393,6 +408,7 @@ async def stream_ide_chat_endpoint(
     memory_context = ContextManager.build_context_prompt_block(
         db, current_user.id, project_id=project.id, query=payload.message[:300]
     )
+    pref_provider = _get_user_preferred_provider(db, current_user.id)
     UsageService.increment_chat(db, current_user.id)
 
     clean_history = [
@@ -410,6 +426,7 @@ async def stream_ide_chat_endpoint(
                 history=clean_history,
                 memory_context=memory_context,
                 double_verify=payload.double_verify,
+                preferred_provider=pref_provider,
             ):
                 yield chunk
         except Exception as exc:

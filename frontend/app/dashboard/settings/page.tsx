@@ -4,7 +4,7 @@ import React, { useEffect, useState } from "react";
 import { useAuth } from "../../../context/AuthContext";
 import { useTheme } from "../../../context/ThemeContext";
 import { api } from "../../../services/api";
-import { Save, Shield, User as UserIcon, KeyRound, Sun, Moon, Loader2 } from "lucide-react";
+import { Save, Shield, User as UserIcon, KeyRound, Sun, Moon, Loader2, Activity, CheckCircle2, AlertTriangle } from "lucide-react";
 import toast from "react-hot-toast";
 
 export default function SettingsPage() {
@@ -30,6 +30,10 @@ export default function SettingsPage() {
   });
   const [savingAgent, setSavingAgent] = useState(false);
 
+  const [providerSummary, setProviderSummary] = useState<any>(null);
+  const [providerTestResults, setProviderTestResults] = useState<Record<string, any> | null>(null);
+  const [testingProviders, setTestingProviders] = useState(false);
+
   useEffect(() => {
     if (user) {
       setUsername(user.username);
@@ -38,7 +42,32 @@ export default function SettingsPage() {
     api.get("/api/agents/settings")
       .then((res) => setAgentSettings(res))
       .catch(() => {});
+    api.get("/api/user/providers")
+      .then((res) => setProviderSummary(res))
+      .catch(() => {});
   }, [user]);
+
+  const handleTestProviders = async () => {
+    setTestingProviders(true);
+    try {
+      const res = await api.post("/api/user/providers/test", { provider: "all" });
+      setProviderTestResults(res.results || null);
+      if (res.summary) {
+        setProviderSummary((prev: any) => ({ ...(prev || {}), providers: res.summary }));
+      }
+      const gOk = res.results?.gemini?.ok;
+      const oOk = res.results?.openai?.ok;
+      if (gOk || oOk) {
+        toast.success("Provider check completed");
+      } else {
+        toast.error("All live AI provider checks failed — inspect diagnostics below");
+      }
+    } catch (err: any) {
+      toast.error(err.message || "Connectivity check failed");
+    } finally {
+      setTestingProviders(false);
+    }
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -205,6 +234,62 @@ export default function SettingsPage() {
           <span>Save Preferences</span>
         </button>
       </form>
+
+      {/* AI Provider & API Key Diagnostics */}
+      <div className="p-5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <Activity className="w-4 h-4 text-blue-400" />
+            <span>API Key &amp; Model Connectivity</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleTestProviders}
+            disabled={testingProviders}
+            className="px-3 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+          >
+            {testingProviders ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Activity className="w-3.5 h-3.5 text-emerald-400" />}
+            <span>{testingProviders ? "Testing..." : "Test Connectivity"}</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          {(["gemini", "openai"] as const).map((provKey) => {
+            const pInfo = providerSummary?.providers?.[provKey];
+            const liveRes = providerTestResults?.[provKey];
+            const diag = liveRes || pInfo?.diagnostic;
+            const isHealthy = liveRes ? liveRes.ok : diag?.status === "healthy";
+            return (
+              <div key={provKey} className="p-3 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold uppercase tracking-wide">{provKey}</span>
+                  {isHealthy ? (
+                    <span className="inline-flex items-center gap-1 text-emerald-400">
+                      <CheckCircle2 className="w-3.5 h-3.5" /> Connected
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-amber-400">
+                      <AlertTriangle className="w-3.5 h-3.5" /> {diag?.status || (pInfo?.configured ? "Unchecked" : "Missing Key")}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[var(--text-secondary)]">
+                  Key: <span className="font-mono">{pInfo?.key_hint || "Not configured"}</span>
+                </div>
+                <div className="text-[var(--text-secondary)]">
+                  Model: <span className="font-mono">{liveRes?.model || pInfo?.primary_model || pInfo?.model || "—"}</span>
+                  {liveRes?.latency_ms ? ` (${liveRes.latency_ms}ms)` : ""}
+                </div>
+                {diag?.message && (
+                  <p className="text-[11px] text-[var(--text-secondary)] break-words pt-0.5">
+                    {diag.message}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
 
       {/* Password */}
       <form onSubmit={handleChangePassword} className="p-5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-4">

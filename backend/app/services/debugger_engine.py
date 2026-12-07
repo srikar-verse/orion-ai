@@ -139,12 +139,11 @@ class DebuggerEngine:
                     "classification": error_classification,
                 }
 
-        gemini = AIService.get_gemini_client()
         proposed_code = None
         proposed_explanation = ""
         provider_used = "deterministic"
 
-        if (inspect_code or raw_output) and gemini:
+        if inspect_code or raw_output:
             prompt = (
                 "You are the Orion AI Intelligent Debugging Engine.\n"
                 f"Error Category: {error_classification['category']}\n"
@@ -157,24 +156,31 @@ class DebuggerEngine:
                 '  "fixed_snippet": corrected version of the provided file snippet (or null if no file was provided).\n'
                 "Avoid unrelated refactoring."
             )
-            try:
-                res = gemini.models.generate_content(
-                    model=settings.GEMINI_MODEL,
-                    contents=prompt,
-                )
-                txt = (res.text or "").strip()
-                if txt.startswith("```json"):
-                    txt = txt[7:]
-                elif txt.startswith("```"):
-                    txt = txt[3:]
-                if txt.endswith("```"):
-                    txt = txt[:-3]
-                data = json.loads(txt.strip())
-                proposed_explanation = data.get("explanation", "")
-                proposed_code = data.get("fixed_snippet")
-                provider_used = "gemini"
-            except Exception as exc:
-                logger.warning("Gemini debug proposal error: %s", exc)
+            txt, ai_prov, ai_err = AIService.generate_text_sync(
+                prompt=prompt,
+                system_prompt="You are Orion AI Debugger. Return ONLY valid JSON with keys explanation and fixed_snippet.",
+                temperature=0.1,
+                timeout_seconds=15.0,
+            )
+            if txt:
+                try:
+                    clean = txt.strip()
+                    if clean.startswith("```json"):
+                        clean = clean[7:]
+                    elif clean.startswith("```"):
+                        clean = clean[3:]
+                    if clean.endswith("```"):
+                        clean = clean[:-3]
+                    data = json.loads(clean.strip())
+                    proposed_explanation = data.get("explanation", "")
+                    proposed_code = data.get("fixed_snippet")
+                    provider_used = ai_prov.split(":")[0]
+                except Exception as exc:
+                    logger.warning("Debugger JSON parse warning (%s): %s", ai_prov, exc)
+                    proposed_explanation = txt
+                    provider_used = ai_prov.split(":")[0]
+            elif ai_err:
+                logger.warning("AI debug proposal unavailable: %s", ai_err)
 
         if not proposed_explanation:
             detail_extra = f" Static check: {static_check['details']}" if static_check else ""

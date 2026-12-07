@@ -65,6 +65,7 @@ class MultiAgentEngine:
         prompt: str,
         project_tree: List[Dict[str, Any]],
         memory_block: str = "",
+        preferred_provider: str = "auto",
     ) -> Dict[str, Any]:
         """PLANNER AGENT: Analyzes complexity, dependencies, and selects minimal required agents."""
         file_list = [f["path"] for f in project_tree if not f.get("is_dir")][:40]
@@ -88,8 +89,9 @@ class MultiAgentEngine:
         text, provider, err = await AIService.generate_text(
             prompt=planner_prompt,
             system_prompt=planner_sys,
+            preferred_provider=preferred_provider,
             temperature=0.1,
-            timeout_seconds=25.0,
+            timeout_seconds=20.0,
         )
 
         valid_agents = {"Coding Agent", "Debugging Agent", "Testing Agent", "Review Agent", "Documentation Agent"}
@@ -158,6 +160,7 @@ class MultiAgentEngine:
         target_file: Optional[str],
         memory_block: str = "",
         allow_write: bool = False,
+        preferred_provider: str = "auto",
     ) -> Dict[str, Any]:
         """CODING AGENT: Reads real project file and generates real code + unified diff."""
         rel_path = target_file or "main.py"
@@ -189,8 +192,9 @@ class MultiAgentEngine:
         text, provider, err = await AIService.generate_text(
             prompt=user_prompt,
             system_prompt=sys_prompt,
+            preferred_provider=preferred_provider,
             temperature=0.15,
-            timeout_seconds=45.0,
+            timeout_seconds=25.0,
         )
         if not text:
             return {
@@ -337,6 +341,7 @@ class MultiAgentEngine:
         cls,
         task_prompt: str,
         generated_context: str,
+        preferred_provider: str = "auto",
     ) -> Dict[str, Any]:
         """REVIEW AGENT: Inspects generated code/diffs for correctness, security, and requirements."""
         sys_prompt = (
@@ -346,8 +351,9 @@ class MultiAgentEngine:
         text, provider, err = await AIService.generate_text(
             prompt=f"Task: {task_prompt}\n\nArtifacts to review:\n{generated_context[:4000]}",
             system_prompt=sys_prompt,
+            preferred_provider=preferred_provider,
             temperature=0.1,
-            timeout_seconds=30.0,
+            timeout_seconds=20.0,
         )
         if not text:
             return {
@@ -361,6 +367,7 @@ class MultiAgentEngine:
         cls,
         task_prompt: str,
         generated_context: str,
+        preferred_provider: str = "auto",
     ) -> Dict[str, Any]:
         """DOCUMENTATION AGENT: Produces accurate technical documentation for implementation decisions."""
         sys_prompt = (
@@ -370,8 +377,9 @@ class MultiAgentEngine:
         text, provider, err = await AIService.generate_text(
             prompt=f"Task: {task_prompt}\n\nImplementation Context:\n{generated_context[:4000]}",
             system_prompt=sys_prompt,
+            preferred_provider=preferred_provider,
             temperature=0.2,
-            timeout_seconds=30.0,
+            timeout_seconds=20.0,
         )
         if not text:
             return {
@@ -433,7 +441,8 @@ class MultiAgentEngine:
             db.commit()
             yield f"data: {json.dumps({'event': 'agent_step', 'step_id': plan_step.id, 'agent_name': 'Planner Agent', 'status': 'PLANNING', 'desc': plan_step.task_description})}\n\n"
 
-            plan = await cls.run_planner_agent(prompt, project_tree, memory_block)
+            pref_prov = agent_cfg.preferred_provider or "auto"
+            plan = await cls.run_planner_agent(prompt, project_tree, memory_block, preferred_provider=pref_prov)
             plan_step.status = "COMPLETED"
             plan_step.duration_ms = int((time.time() - t0) * 1000)
             plan_step.output_text = (
@@ -484,7 +493,7 @@ class MultiAgentEngine:
                             diff = res.get("diff", "")
                         elif agent_name == "Coding Agent":
                             allow_auto_write = bool(agent_cfg.allow_file_modification) and not bool(agent_cfg.require_confirmation_changes)
-                            res = await cls.run_coder_agent(prompt, proj_dir, target_file, memory_block, allow_write=allow_auto_write)
+                            res = await cls.run_coder_agent(prompt, proj_dir, target_file, memory_block, allow_write=allow_auto_write, preferred_provider=pref_prov)
                             out = res.get("explanation", "")
                             if not res.get("applied") and res.get("diff"):
                                 out += "\n\n> *Confirmation required before writing changes to disk (see diff below).*"
@@ -494,11 +503,11 @@ class MultiAgentEngine:
                             out = res.get("output", "")
                             diff = ""
                         elif agent_name == "Review Agent":
-                            res = await cls.run_review_agent(prompt, "\n\n".join(collected_artifacts) or prompt)
+                            res = await cls.run_review_agent(prompt, "\n\n".join(collected_artifacts) or prompt, preferred_provider=pref_prov)
                             out = res.get("review", "")
                             diff = ""
                         elif agent_name == "Documentation Agent":
-                            res = await cls.run_docs_agent(prompt, "\n\n".join(collected_artifacts) or prompt)
+                            res = await cls.run_docs_agent(prompt, "\n\n".join(collected_artifacts) or prompt, preferred_provider=pref_prov)
                             out = res.get("docs", "")
                             diff = ""
                         else:

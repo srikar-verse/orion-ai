@@ -655,3 +655,33 @@ def test_interactive_stdin_streaming_and_stop(client: TestClient):
     assert stop_res["status"] == "STOPPED"
     done_s = _wait_for_exit(client, headers, ss_id)
     assert done_s["status"] == "STOPPED"
+
+
+def test_api_key_masking_and_error_classification(client: TestClient):
+    from app.core.config import settings
+    from app.services.ai_service import _classify_provider_error
+
+    headers, _ = _register_and_auth(client, "keyaudit@example.com", "KeyAuditUser")
+    prov = client.get("/api/user/providers", headers=headers)
+    assert prov.status_code == 200
+    body = prov.json()
+    assert "providers" in body
+    gem = body["providers"]["gemini"]
+    oa = body["providers"]["openai"]
+    if settings.GEMINI_API_KEY:
+        assert settings.GEMINI_API_KEY not in json.dumps(body)
+        assert "..." in gem["key_hint"]
+    if settings.OPENAI_API_KEY:
+        assert settings.OPENAI_API_KEY not in json.dumps(body)
+        assert "..." in oa["key_hint"]
+
+    bad_prov = client.post("/api/user/providers/test", headers=headers, json={"provider": "unknown_ai"})
+    assert bad_prov.status_code == 400
+
+    assert _classify_provider_error("gemini", "m", Exception("401 UNAUTHENTICATED: API_KEY_INVALID"))["category"] == "auth_error"
+    assert _classify_provider_error("openai", "m", Exception("Error code: 429 - You have no credits remaining."))["category"] == "quota_exhausted"
+    assert _classify_provider_error("gemini", "m", Exception("429 Too Many Requests: rate limit exceeded"))["retry_same"] is True
+    assert _classify_provider_error("gemini", "m", Exception("404 NOT_FOUND: model no longer available"))["category"] == "model_not_found"
+    assert _classify_provider_error("gemini", "m", TimeoutError("ReadTimeout"))["category"] == "timeout"
+    assert _classify_provider_error("gemini", "m", Exception("503 Service Unavailable"))["category"] == "upstream_unavailable"
+    assert _classify_provider_error("openai", "m", Exception("ConnectError: getaddrinfo failed"))["category"] == "network_error"

@@ -65,10 +65,19 @@ class Settings:
 
     # AI Providers
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
-    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.6-flash").strip()
-    GEMINI_SECONDARY_MODEL: str = os.getenv("GEMINI_SECONDARY_MODEL", "gemini-3.5-flash-lite").strip()
+    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+    GEMINI_SECONDARY_MODEL: str = os.getenv("GEMINI_SECONDARY_MODEL", "gemini-3.1-flash-lite").strip()
+    GEMINI_FALLBACK_MODELS: List[str] = [
+        m.strip()
+        for m in os.getenv(
+            "GEMINI_FALLBACK_MODELS",
+            "gemini-flash-lite-latest,gemini-3.7-flash,gemini-3.8-flash,gemini-3.5-flash",
+        ).split(",")
+        if m.strip()
+    ]
     OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
     OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+    AI_REQUEST_TIMEOUT_SECONDS: float = min(max(float(os.getenv("AI_REQUEST_TIMEOUT_SECONDS", "15.0")), 5.0), 60.0)
 
     # Stripe Billing
     STRIPE_API_KEY: str = os.getenv("STRIPE_API_KEY", "").strip()

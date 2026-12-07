@@ -1,10 +1,101 @@
 import asyncio
+import datetime
 import json
 import logging
-from typing import AsyncGenerator, Dict, List, Optional, Tuple
+import threading
+import time
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 from app.core.config import settings
 
 logger = logging.getLogger("orion.ai")
+
+_DIAG_LOCK = threading.Lock()
+_PROVIDER_DIAGNOSTICS: Dict[str, Dict[str, Any]] = {
+    "gemini": {"status": "unknown", "http_status": None, "category": None, "model": settings.GEMINI_MODEL, "message": "", "checked_at": None},
+    "openai": {"status": "unknown", "http_status": None, "category": None, "model": settings.OPENAI_MODEL, "message": "", "checked_at": None},
+}
+
+
+def mask_api_key(value: Optional[str]) -> str:
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    if len(raw) <= 8:
+        return "*" * len(raw)
+    return f"{raw[:6]}...{raw[-4:]} (len={len(raw)})"
+
+
+def _classify_provider_error(provider: str, model: str, exc: Exception) -> Dict[str, Any]:
+    """
+    Normalize HTTP / SDK / network exceptions into a consistent diagnostic classification.
+    Determines whether retrying the same model or remaining models on the same provider makes sense.
+    """
+    msg = str(exc) or type(exc).__name__
+    low = msg.lower()
+    http_status: Optional[int] = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if not isinstance(http_status, int):
+        for code in (400, 401, 403, 404, 408, 409, 429, 500, 502, 503, 504):
+            if f" {code} " in f" {msg} " or f"code: {code}" in low or f"'code': {code}" in low:
+                http_status = code
+                break
+
+    category = "provider_error"
+    retry_same = False
+    skip_provider = False
+
+    if http_status in (401, 403) or "api_key_invalid" in low or "invalid api key" in low or "unauthenticated" in low or "permission_denied" in low:
+        category = "auth_error"
+        http_status = http_status or 401
+        skip_provider = True
+    elif http_status == 429 or "ratelimit" in low or "rate limit" in low or "resource_exhausted" in low:
+        if any(k in low for k in ("no credits", "insufficient_quota", "billing", "exceeded your current quota", "quota exceeded for metric")):
+            category = "quota_exhausted"
+            http_status = 429
+            skip_provider = True
+        else:
+            category = "rate_limit"
+            http_status = 429
+            retry_same = True
+    elif http_status == 404 or "not_found" in low or "no longer available" in low:
+        category = "model_not_found"
+        http_status = 404
+    elif http_status == 400 or "invalid_argument" in low or "bad request" in low:
+        category = "bad_request"
+        http_status = 400
+    elif http_status in (408, 504) or isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
+        k in low for k in ("readtimeout", "timed out", "timeout", "deadline_exceeded")
+    ):
+        category = "timeout"
+        http_status = http_status or 504
+    elif http_status in (500, 502, 503) or any(k in low for k in ("unavailable", "bad gateway", "service unavailable", "high demand", "overloaded")):
+        category = "upstream_unavailable"
+        http_status = http_status or 503
+    elif any(k in low for k in ("connecterror", "getaddrinfo", "name or service not known", "dns", "connection refused", "network")):
+        category = "network_error"
+        http_status = 502
+        skip_provider = True
+
+    return {
+        "provider": provider,
+        "model": model,
+        "category": category,
+        "http_status": http_status,
+        "retry_same": retry_same,
+        "skip_provider": skip_provider,
+        "message": msg[:360],
+    }
+
+
+def _record_diag(provider: str, status_str: str, model: str, http_status: Optional[int] = None, category: Optional[str] = None, message: str = "") -> None:
+    with _DIAG_LOCK:
+        _PROVIDER_DIAGNOSTICS[provider] = {
+            "status": status_str,
+            "http_status": http_status,
+            "category": category,
+            "model": model,
+            "message": message[:320],
+            "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
 
 
 class AIService:
@@ -14,36 +105,211 @@ class AIService:
     """
 
     @staticmethod
-    def get_gemini_client(custom_key: Optional[str] = None):
+    def _gemini_model_candidates() -> List[str]:
+        raw = [
+            settings.GEMINI_MODEL,
+            settings.GEMINI_SECONDARY_MODEL,
+            *settings.GEMINI_FALLBACK_MODELS,
+        ]
+        seen = set()
+        ordered: List[str] = []
+        for m in raw:
+            name = (m or "").strip()
+            if name and name not in seen:
+                seen.add(name)
+                ordered.append(name)
+        return ordered
+
+    @staticmethod
+    def _provider_order(preferred_provider: str = "auto") -> List[str]:
+        pref = (preferred_provider or "auto").strip().lower()
+        if pref == "openai":
+            return ["openai", "gemini"]
+        return ["gemini", "openai"]
+
+    @staticmethod
+    def get_gemini_client(custom_key: Optional[str] = None, timeout_seconds: Optional[float] = None):
         api_key = (custom_key or settings.GEMINI_API_KEY).strip()
         if not api_key:
             return None
         try:
             from google import genai
-            return genai.Client(api_key=api_key)
+            from google.genai import types
+
+            timeout_ms = int(min(max((timeout_seconds or settings.AI_REQUEST_TIMEOUT_SECONDS) * 1000, 3000), 60000))
+            return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms))
         except Exception as exc:
             logger.warning("Failed to initialize Gemini client: %s", exc)
             return None
 
     @staticmethod
-    def get_openai_client(custom_key: Optional[str] = None):
+    def get_openai_client(custom_key: Optional[str] = None, timeout_seconds: Optional[float] = None):
         api_key = (custom_key or settings.OPENAI_API_KEY).strip()
         if not api_key:
             return None
         try:
             from openai import OpenAI
-            return OpenAI(api_key=api_key)
+
+            timeout_val = min(max(float(timeout_seconds or settings.AI_REQUEST_TIMEOUT_SECONDS), 3.0), 60.0)
+            return OpenAI(api_key=api_key, timeout=timeout_val, max_retries=0)
         except Exception as exc:
             logger.warning("Failed to initialize OpenAI client: %s", exc)
             return None
 
     @classmethod
-    def get_provider_status(cls) -> Dict[str, bool]:
+    def get_provider_status(cls) -> Dict[str, Any]:
+        with _DIAG_LOCK:
+            diag_copy = {k: dict(v) for k, v in _PROVIDER_DIAGNOSTICS.items()}
+        gemini_ready = bool(settings.GEMINI_API_KEY)
+        openai_ready = bool(settings.OPENAI_API_KEY)
+        # If OpenAI has already been observed as quota-exhausted or auth-invalid, surface honestly
+        openai_diag = diag_copy.get("openai", {})
+        if openai_diag.get("category") in ("quota_exhausted", "auth_error"):
+            openai_usable = False
+        else:
+            openai_usable = openai_ready
         return {
-            "gemini_configured": bool(settings.GEMINI_API_KEY),
-            "openai_configured": bool(settings.OPENAI_API_KEY),
-            "double_engine_capable": bool(settings.GEMINI_API_KEY and settings.OPENAI_API_KEY),
+            "gemini_configured": gemini_ready,
+            "openai_configured": openai_ready,
+            "double_engine_capable": bool(gemini_ready and openai_usable),
+            "primary_gemini_model": settings.GEMINI_MODEL,
+            "secondary_gemini_model": settings.GEMINI_SECONDARY_MODEL,
+            "openai_model": settings.OPENAI_MODEL,
+            "diagnostics": diag_copy,
         }
+
+    @classmethod
+    def get_masked_key_summary(cls) -> Dict[str, Any]:
+        with _DIAG_LOCK:
+            diag_copy = {k: dict(v) for k, v in _PROVIDER_DIAGNOSTICS.items()}
+        return {
+            "gemini": {
+                "configured": bool(settings.GEMINI_API_KEY),
+                "key_hint": mask_api_key(settings.GEMINI_API_KEY),
+                "primary_model": settings.GEMINI_MODEL,
+                "secondary_model": settings.GEMINI_SECONDARY_MODEL,
+                "fallback_models": settings.GEMINI_FALLBACK_MODELS,
+                "diagnostic": diag_copy.get("gemini"),
+            },
+            "openai": {
+                "configured": bool(settings.OPENAI_API_KEY),
+                "key_hint": mask_api_key(settings.OPENAI_API_KEY),
+                "model": settings.OPENAI_MODEL,
+                "diagnostic": diag_copy.get("openai"),
+            },
+            "timeout_seconds": settings.AI_REQUEST_TIMEOUT_SECONDS,
+        }
+
+    @classmethod
+    async def test_provider_connectivity(
+        cls,
+        provider: str = "all",
+        custom_gemini_key: Optional[str] = None,
+        custom_openai_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Verify real connectivity, API key validity, and model availability without persisting plaintext override keys.
+        """
+        target = (provider or "all").strip().lower()
+        results: Dict[str, Any] = {}
+        loop = asyncio.get_running_loop()
+
+        if target in ("all", "gemini"):
+            t0 = time.perf_counter()
+            client = cls.get_gemini_client(custom_key=custom_gemini_key, timeout_seconds=10.0)
+            if not client:
+                results["gemini"] = {"ok": False, "status": "not_configured", "http_status": None, "message": "GEMINI_API_KEY is not configured."}
+            else:
+                from google.genai import types
+                g_err: Optional[Dict[str, Any]] = None
+                working_model: Optional[str] = None
+                for g_model in cls._gemini_model_candidates():
+                    try:
+                        def _ping(m=g_model):
+                            return client.models.generate_content(
+                                model=m,
+                                contents="Reply with OK",
+                                config=types.GenerateContentConfig(
+                                    max_output_tokens=8,
+                                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                                ),
+                            ).text
+
+                        txt = await asyncio.wait_for(loop.run_in_executor(None, _ping), timeout=12.0)
+                        if txt is not None:
+                            working_model = g_model
+                            break
+                    except Exception as exc:
+                        g_err = _classify_provider_error("gemini", g_model, exc)
+                        if g_err["skip_provider"]:
+                            break
+
+                latency_ms = int((time.perf_counter() - t0) * 1000)
+                if working_model:
+                    if not custom_gemini_key:
+                        _record_diag("gemini", "healthy", working_model, 200, None, "Verified OK")
+                    results["gemini"] = {
+                        "ok": True,
+                        "status": "healthy",
+                        "http_status": 200,
+                        "model": working_model,
+                        "latency_ms": latency_ms,
+                        "message": f"Connected successfully using {working_model}.",
+                    }
+                else:
+                    err_info = g_err or {"category": "unknown", "http_status": 503, "message": "Gemini call returned empty response."}
+                    if not custom_gemini_key:
+                        _record_diag("gemini", "error", settings.GEMINI_MODEL, err_info["http_status"], err_info["category"], err_info["message"])
+                    results["gemini"] = {
+                        "ok": False,
+                        "status": err_info["category"],
+                        "http_status": err_info["http_status"],
+                        "model": err_info.get("model"),
+                        "latency_ms": latency_ms,
+                        "message": err_info["message"],
+                    }
+
+        if target in ("all", "openai"):
+            t0 = time.perf_counter()
+            oc = cls.get_openai_client(custom_key=custom_openai_key, timeout_seconds=10.0)
+            if not oc:
+                results["openai"] = {"ok": False, "status": "not_configured", "http_status": None, "message": "OPENAI_API_KEY is not configured."}
+            else:
+                try:
+                    def _ping_oa():
+                        return oc.chat.completions.create(
+                            model=settings.OPENAI_MODEL,
+                            messages=[{"role": "user", "content": "Say OK"}],
+                            max_tokens=5,
+                        ).choices[0].message.content
+
+                    await asyncio.wait_for(loop.run_in_executor(None, _ping_oa), timeout=16.0)
+                    latency_ms = int((time.perf_counter() - t0) * 1000)
+                    if not custom_openai_key:
+                        _record_diag("openai", "healthy", settings.OPENAI_MODEL, 200, None, "Verified OK")
+                    results["openai"] = {
+                        "ok": True,
+                        "status": "healthy",
+                        "http_status": 200,
+                        "model": settings.OPENAI_MODEL,
+                        "latency_ms": latency_ms,
+                        "message": f"Connected successfully using {settings.OPENAI_MODEL}.",
+                    }
+                except Exception as exc:
+                    latency_ms = int((time.perf_counter() - t0) * 1000)
+                    err_info = _classify_provider_error("openai", settings.OPENAI_MODEL, exc)
+                    if not custom_openai_key:
+                        _record_diag("openai", "error", settings.OPENAI_MODEL, err_info["http_status"], err_info["category"], err_info["message"])
+                    results["openai"] = {
+                        "ok": False,
+                        "status": err_info["category"],
+                        "http_status": err_info["http_status"],
+                        "model": settings.OPENAI_MODEL,
+                        "latency_ms": latency_ms,
+                        "message": err_info["message"],
+                    }
+
+        return results
 
     @staticmethod
     def _build_system_prompt(
@@ -89,64 +355,91 @@ class AIService:
         return "assistant"
 
     @classmethod
-    async def generate_text(
+    def extract_image_text(cls, file_content: bytes, mime_type: str) -> Optional[str]:
+        """Synchronously extract image OCR text via Gemini Vision with bounded timeout and model fallback."""
+        timeout_s = min(settings.AI_REQUEST_TIMEOUT_SECONDS, 15.0)
+        gemini = cls.get_gemini_client(timeout_seconds=timeout_s)
+        if not gemini:
+            return None
+        from google.genai import types
+
+        for g_model in cls._gemini_model_candidates():
+            try:
+                resp = gemini.models.generate_content(
+                    model=g_model,
+                    contents=[
+                        types.Part.from_bytes(data=file_content, mime_type=mime_type),
+                        "Extract all readable text and summarize key technical details from this image faithfully.",
+                    ],
+                    config=types.GenerateContentConfig(
+                        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                    ),
+                )
+                if resp and resp.text:
+                    _record_diag("gemini", "healthy", g_model, 200, None, "Vision OCR OK")
+                    return resp.text.strip()
+            except Exception as exc:
+                err_info = _classify_provider_error("gemini", g_model, exc)
+                logger.warning("Gemini image OCR (%s) failed [%s]: %s", g_model, err_info["category"], err_info["message"])
+                _record_diag("gemini", "error", g_model, err_info["http_status"], err_info["category"], err_info["message"])
+                if err_info["skip_provider"]:
+                    break
+        return None
+
+    @classmethod
+    def generate_text_sync(
         cls,
         prompt: str,
         system_prompt: str = "You are Orion AI, an accurate software engineering assistant.",
         preferred_provider: str = "auto",
         temperature: float = 0.2,
-        timeout_seconds: float = 45.0,
+        timeout_seconds: Optional[float] = None,
     ) -> Tuple[Optional[str], str, Optional[str]]:
-        """
-        Non-streaming single generation returning (text, provider_used, error_note).
-        """
-        providers = ["gemini", "openai"] if preferred_provider != "openai" else ["openai", "gemini"]
+        """Synchronous generation for worker threads (e.g., DebuggerEngine) with timeout + multi-model fallback."""
+        req_timeout = min(max(float(timeout_seconds or settings.AI_REQUEST_TIMEOUT_SECONDS), 4.0), 45.0)
+        errors: List[str] = []
 
-        errors = []
-        for prov in providers:
+        for prov in cls._provider_order(preferred_provider):
             if prov == "gemini":
-                gemini = cls.get_gemini_client()
+                gemini = cls.get_gemini_client(timeout_seconds=req_timeout)
                 if not gemini:
                     continue
-                from google import genai
-                loop = asyncio.get_running_loop()
-                full_prompt = f"{system_prompt}\n\n{prompt}"
-                gemini_models = list(dict.fromkeys([
-                    settings.GEMINI_MODEL,
-                    settings.GEMINI_SECONDARY_MODEL,
-                    "gemini-3.7-flash",
-                    "gemini-3.8-flash",
-                    "gemini-3.5-flash",
-                ]))
-                for g_model in gemini_models:
-                    try:
-                        def _call_gemini(m=g_model):
-                            resp = gemini.models.generate_content(
-                                model=m,
-                                contents=full_prompt,
-                                config=genai.types.GenerateContentConfig(temperature=temperature),
-                            )
-                            return resp.text
+                from google.genai import types
 
-                        text = await asyncio.wait_for(
-                            loop.run_in_executor(None, _call_gemini),
-                            timeout=timeout_seconds,
-                        )
-                        if text:
-                            return text.strip(), f"gemini:{g_model}", None
-                    except Exception as exc:
-                        msg = f"Gemini ({g_model}) error: {exc}"
-                        logger.warning(msg)
-                        errors.append(msg)
+                full_prompt = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
+                for g_model in cls._gemini_model_candidates():
+                    for attempt in range(2):
+                        try:
+                            resp = gemini.models.generate_content(
+                                model=g_model,
+                                contents=full_prompt,
+                                config=types.GenerateContentConfig(
+                                    temperature=temperature,
+                                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                                ),
+                            )
+                            text = (getattr(resp, "text", None) or "").strip()
+                            if text:
+                                _record_diag("gemini", "healthy", g_model, 200, None, "OK")
+                                return text, f"gemini:{g_model}", None
+                        except Exception as exc:
+                            err_info = _classify_provider_error("gemini", g_model, exc)
+                            logger.warning("Gemini sync (%s) [%s]: %s", g_model, err_info["category"], err_info["message"])
+                            _record_diag("gemini", "error", g_model, err_info["http_status"], err_info["category"], err_info["message"])
+                            errors.append(f"Gemini ({g_model}) [{err_info['category']}]: {err_info['message']}")
+                            if err_info["retry_same"] and attempt == 0:
+                                time.sleep(0.8)
+                                continue
+                            break
+                    if errors and "auth_error" in errors[-1] or (errors and "quota_exhausted" in errors[-1]):
+                        break
 
             elif prov == "openai":
-                openai_client = cls.get_openai_client()
+                openai_client = cls.get_openai_client(timeout_seconds=req_timeout)
                 if not openai_client:
                     continue
-                try:
-                    loop = asyncio.get_running_loop()
-
-                    def _call_openai():
+                for attempt in range(2):
+                    try:
                         resp = openai_client.chat.completions.create(
                             model=settings.OPENAI_MODEL,
                             messages=[
@@ -155,18 +448,114 @@ class AIService:
                             ],
                             temperature=temperature,
                         )
-                        return resp.choices[0].message.content
+                        text = (resp.choices[0].message.content or "").strip()
+                        if text:
+                            _record_diag("openai", "healthy", settings.OPENAI_MODEL, 200, None, "OK")
+                            return text, "openai", None
+                    except Exception as exc:
+                        err_info = _classify_provider_error("openai", settings.OPENAI_MODEL, exc)
+                        logger.warning("OpenAI sync [%s]: %s", err_info["category"], err_info["message"])
+                        _record_diag("openai", "error", settings.OPENAI_MODEL, err_info["http_status"], err_info["category"], err_info["message"])
+                        errors.append(f"OpenAI [{err_info['category']}]: {err_info['message']}")
+                        if err_info["retry_same"] and attempt == 0:
+                            time.sleep(0.8)
+                            continue
+                        break
 
-                    text = await asyncio.wait_for(
-                        loop.run_in_executor(None, _call_openai),
-                        timeout=timeout_seconds,
-                    )
-                    if text:
-                        return text.strip(), "openai", None
-                except Exception as exc:
-                    msg = f"OpenAI error: {exc}"
-                    logger.warning(msg)
-                    errors.append(msg)
+        return None, "none", "; ".join(errors) if errors else "No AI provider keys configured."
+
+    @classmethod
+    async def generate_text(
+        cls,
+        prompt: str,
+        system_prompt: str = "You are Orion AI, an accurate software engineering assistant.",
+        preferred_provider: str = "auto",
+        temperature: float = 0.2,
+        timeout_seconds: Optional[float] = None,
+    ) -> Tuple[Optional[str], str, Optional[str]]:
+        """Non-streaming async generation with HTTP timeouts, error classification, and provider failover."""
+        req_timeout = min(max(float(timeout_seconds or settings.AI_REQUEST_TIMEOUT_SECONDS), 4.0), 45.0)
+        loop = asyncio.get_running_loop()
+        errors: List[str] = []
+
+        for prov in cls._provider_order(preferred_provider):
+            if prov == "gemini":
+                gemini = cls.get_gemini_client(timeout_seconds=req_timeout)
+                if not gemini:
+                    continue
+                from google.genai import types
+
+                full_prompt = f"{system_prompt}\n\n{prompt}"
+                skip_provider = False
+                for g_model in cls._gemini_model_candidates():
+                    for attempt in range(2):
+                        try:
+                            def _call_gemini(m=g_model):
+                                resp = gemini.models.generate_content(
+                                    model=m,
+                                    contents=full_prompt,
+                                    config=types.GenerateContentConfig(
+                                        temperature=temperature,
+                                        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                                    ),
+                                )
+                                return resp.text
+
+                            text = await asyncio.wait_for(
+                                loop.run_in_executor(None, _call_gemini),
+                                timeout=req_timeout + 2.0,
+                            )
+                            if text:
+                                _record_diag("gemini", "healthy", g_model, 200, None, "OK")
+                                return text.strip(), f"gemini:{g_model}", None
+                        except Exception as exc:
+                            err_info = _classify_provider_error("gemini", g_model, exc)
+                            logger.warning("Gemini (%s) error [%s]: %s", g_model, err_info["category"], err_info["message"])
+                            _record_diag("gemini", "error", g_model, err_info["http_status"], err_info["category"], err_info["message"])
+                            errors.append(f"Gemini ({g_model}) [{err_info['category']}]: {err_info['message']}")
+                            if err_info["skip_provider"]:
+                                skip_provider = True
+                                break
+                            if err_info["retry_same"] and attempt == 0:
+                                await asyncio.sleep(0.8)
+                                continue
+                            break
+                    if skip_provider:
+                        break
+
+            elif prov == "openai":
+                openai_client = cls.get_openai_client(timeout_seconds=req_timeout)
+                if not openai_client:
+                    continue
+                for attempt in range(2):
+                    try:
+                        def _call_openai():
+                            resp = openai_client.chat.completions.create(
+                                model=settings.OPENAI_MODEL,
+                                messages=[
+                                    {"role": "system", "content": system_prompt},
+                                    {"role": "user", "content": prompt},
+                                ],
+                                temperature=temperature,
+                            )
+                            return resp.choices[0].message.content
+
+                        text = await asyncio.wait_for(
+                            loop.run_in_executor(None, _call_openai),
+                            timeout=req_timeout + 2.0,
+                        )
+                        if text:
+                            _record_diag("openai", "healthy", settings.OPENAI_MODEL, 200, None, "OK")
+                            return text.strip(), "openai", None
+                    except Exception as exc:
+                        err_info = _classify_provider_error("openai", settings.OPENAI_MODEL, exc)
+                        logger.warning("OpenAI error [%s]: %s", err_info["category"], err_info["message"])
+                        _record_diag("openai", "error", settings.OPENAI_MODEL, err_info["http_status"], err_info["category"], err_info["message"])
+                        errors.append(f"OpenAI [{err_info['category']}]: {err_info['message']}")
+                        if err_info["retry_same"] and attempt == 0:
+                            await asyncio.sleep(0.8)
+                            continue
+                        break
 
         return None, "none", "; ".join(errors) if errors else "No AI provider keys configured."
 
@@ -181,7 +570,8 @@ class AIService:
         Independent Double-Engine Verification.
         Only reports `verified=True` if a genuinely distinct second AI provider reviews the output.
         """
-        if not primary_response or primary_provider not in ("gemini", "openai"):
+        primary_base = (primary_provider or "").split(":")[0]
+        if not primary_response or primary_base not in ("gemini", "openai"):
             return {
                 "verified": False,
                 "status": "unavailable",
@@ -189,7 +579,7 @@ class AIService:
                 "notes": "Double-engine verification skipped: primary response was not generated by a configured LLM.",
             }
 
-        secondary_provider = "openai" if primary_provider == "gemini" else "gemini"
+        secondary_provider = "openai" if primary_base == "gemini" else "gemini"
         verify_system = (
             "You are an independent technical verifier reviewing an AI response for accuracy, bugs, security issues, and omissions. "
             "Compare the response against the user's request. Be concise (max 6 bullets). "
@@ -197,13 +587,15 @@ class AIService:
         )
         verify_prompt = (
             f"User Request:\n{user_prompt[:2000]}\n\n"
-            f"Primary Engine ({primary_provider}) Response:\n{primary_response[:4000]}\n\n"
+            f"Primary Engine ({primary_base}) Response:\n{primary_response[:4000]}\n\n"
             "Provide an independent verification critique."
         )
 
-        # Call ONLY the distinct secondary provider (no fallback back to primary!)
+        loop = asyncio.get_running_loop()
+        req_timeout = min(settings.AI_REQUEST_TIMEOUT_SECONDS, 18.0)
+
         if secondary_provider == "openai":
-            client = cls.get_openai_client()
+            client = cls.get_openai_client(timeout_seconds=req_timeout)
             if not client:
                 return {
                     "verified": False,
@@ -212,7 +604,6 @@ class AIService:
                     "notes": "Independent verification unavailable: OPENAI_API_KEY is not configured.",
                 }
             try:
-                loop = asyncio.get_running_loop()
                 review_text = await asyncio.wait_for(
                     loop.run_in_executor(
                         None,
@@ -225,24 +616,27 @@ class AIService:
                             temperature=0.1,
                         ).choices[0].message.content,
                     ),
-                    timeout=30.0,
+                    timeout=req_timeout + 2.0,
                 )
+                _record_diag("openai", "healthy", settings.OPENAI_MODEL, 200, None, "OK")
                 return {
                     "verified": True,
                     "status": "verified_dual_engine",
                     "secondary_provider": "openai",
-                    "notes": review_text.strip(),
+                    "notes": (review_text or "").strip(),
                 }
             except Exception as exc:
-                logger.warning("Secondary OpenAI verification failed: %s", exc)
+                err_info = _classify_provider_error("openai", settings.OPENAI_MODEL, exc)
+                logger.warning("Secondary OpenAI verification failed [%s]: %s", err_info["category"], err_info["message"])
+                _record_diag("openai", "error", settings.OPENAI_MODEL, err_info["http_status"], err_info["category"], err_info["message"])
                 return {
                     "verified": False,
                     "status": "single_engine_only",
                     "secondary_provider": "openai",
-                    "notes": f"Independent verification unavailable (OpenAI request failed: {exc}). Primary output came solely from {primary_provider}.",
+                    "notes": f"Independent verification unavailable ({err_info['category']}: {err_info['message']}). Primary output came solely from {primary_base}.",
                 }
         else:
-            gemini = cls.get_gemini_client()
+            gemini = cls.get_gemini_client(timeout_seconds=req_timeout)
             if not gemini:
                 return {
                     "verified": False,
@@ -250,34 +644,93 @@ class AIService:
                     "secondary_provider": None,
                     "notes": "Independent verification unavailable: GEMINI_API_KEY is not configured.",
                 }
+            from google.genai import types
+
+            last_err: Optional[Dict[str, Any]] = None
+            for g_model in cls._gemini_model_candidates():
+                try:
+                    review_text = await asyncio.wait_for(
+                        loop.run_in_executor(
+                            None,
+                            lambda m=g_model: gemini.models.generate_content(
+                                model=m,
+                                contents=f"{verify_system}\n\n{verify_prompt}",
+                                config=types.GenerateContentConfig(
+                                    temperature=0.1,
+                                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                                ),
+                            ).text,
+                        ),
+                        timeout=req_timeout + 2.0,
+                    )
+                    if review_text:
+                        _record_diag("gemini", "healthy", g_model, 200, None, "OK")
+                        return {
+                            "verified": True,
+                            "status": "verified_dual_engine",
+                            "secondary_provider": f"gemini:{g_model}",
+                            "notes": review_text.strip(),
+                        }
+                except Exception as exc:
+                    last_err = _classify_provider_error("gemini", g_model, exc)
+                    logger.warning("Secondary Gemini (%s) verification failed [%s]: %s", g_model, last_err["category"], last_err["message"])
+                    _record_diag("gemini", "error", g_model, last_err["http_status"], last_err["category"], last_err["message"])
+                    if last_err["skip_provider"]:
+                        break
+            err_msg = last_err["message"] if last_err else "No Gemini model succeeded"
+            return {
+                "verified": False,
+                "status": "single_engine_only",
+                "secondary_provider": "gemini",
+                "notes": f"Independent verification unavailable (Gemini request failed: {err_msg}). Primary output came solely from {primary_base}.",
+            }
+
+    @classmethod
+    async def _pump_sync_stream(
+        cls,
+        loop: asyncio.AbstractEventLoop,
+        sync_factory,
+        extract_text,
+        timeout_seconds: float,
+    ) -> AsyncGenerator[str, None]:
+        """
+        Safely iterate a synchronous streaming SDK response off the event loop via an asyncio.Queue.
+        Prevents uvicorn event-loop blocking and enforces per-chunk idle timeouts.
+        """
+        queue: asyncio.Queue = asyncio.Queue()
+        cancel_flag = threading.Event()
+
+        def _worker():
             try:
-                from google import genai
-                loop = asyncio.get_running_loop()
-                review_text = await asyncio.wait_for(
-                    loop.run_in_executor(
-                        None,
-                        lambda: gemini.models.generate_content(
-                            model=settings.GEMINI_MODEL,
-                            contents=f"{verify_system}\n\n{verify_prompt}",
-                            config=genai.types.GenerateContentConfig(temperature=0.1),
-                        ).text,
-                    ),
-                    timeout=30.0,
-                )
-                return {
-                    "verified": True,
-                    "status": "verified_dual_engine",
-                    "secondary_provider": "gemini",
-                    "notes": (review_text or "").strip(),
-                }
+                stream = sync_factory()
+                for item in stream:
+                    if cancel_flag.is_set():
+                        break
+                    txt = extract_text(item)
+                    if txt:
+                        loop.call_soon_threadsafe(queue.put_nowait, ("chunk", txt))
+                loop.call_soon_threadsafe(queue.put_nowait, ("eof", None))
             except Exception as exc:
-                logger.warning("Secondary Gemini verification failed: %s", exc)
-                return {
-                    "verified": False,
-                    "status": "single_engine_only",
-                    "secondary_provider": "gemini",
-                    "notes": f"Independent verification unavailable (Gemini request failed: {exc}). Primary output came solely from {primary_provider}.",
-                }
+                loop.call_soon_threadsafe(queue.put_nowait, ("err", exc))
+
+        fut = loop.run_in_executor(None, _worker)
+        try:
+            while True:
+                kind, payload = await asyncio.wait_for(queue.get(), timeout=timeout_seconds)
+                if kind == "chunk":
+                    yield payload
+                elif kind == "eof":
+                    break
+                elif kind == "err":
+                    raise payload
+        finally:
+            cancel_flag.set()
+            # Avoid unawaited exception warnings if the worker finishes later
+            if fut.done():
+                try:
+                    fut.exception()
+                except Exception:
+                    pass
 
     @classmethod
     async def _stream_prompt(
@@ -286,86 +739,103 @@ class AIService:
         user_prompt: str,
         history: Optional[List[Dict[str, str]]] = None,
         temperature: float = 0.2,
+        preferred_provider: str = "auto",
     ) -> AsyncGenerator[Tuple[str, str], None]:
-        """Yields (chunk_text, provider_name) tuples using configured providers."""
-        gemini = cls.get_gemini_client()
-        if gemini:
-            from google import genai
-            history_text = ""
-            if history:
-                history_text = "Prior Conversation:\n" + "\n".join(
-                    f"{m['role'].capitalize()}: {m['content'][:1500]}" for m in history[-8:]
-                ) + "\n\n"
-            full_prompt = f"{system}\n\n{history_text}User: {user_prompt}"
-            loop = asyncio.get_running_loop()
-            gemini_models = list(dict.fromkeys([
-                settings.GEMINI_MODEL,
-                settings.GEMINI_SECONDARY_MODEL,
-                "gemini-3.7-flash",
-                "gemini-3.8-flash",
-                "gemini-3.5-flash",
-            ]))
-            for g_model in gemini_models:
-                try:
-                    stream = await asyncio.wait_for(
-                        loop.run_in_executor(
-                            None,
-                            lambda m=g_model: gemini.models.generate_content_stream(
+        """Yields (chunk_text, provider_name) tuples using configured providers without blocking the event loop."""
+        req_timeout = settings.AI_REQUEST_TIMEOUT_SECONDS
+        loop = asyncio.get_running_loop()
+        errors: List[str] = []
+
+        for prov in cls._provider_order(preferred_provider):
+            if prov == "gemini":
+                gemini = cls.get_gemini_client(timeout_seconds=req_timeout)
+                if not gemini:
+                    continue
+                from google.genai import types
+
+                history_text = ""
+                if history:
+                    history_text = "Prior Conversation:\n" + "\n".join(
+                        f"{m['role'].capitalize()}: {m['content'][:1500]}" for m in history[-8:]
+                    ) + "\n\n"
+                full_prompt = f"{system}\n\n{history_text}User: {user_prompt}"
+
+                skip_provider = False
+                for g_model in cls._gemini_model_candidates():
+                    yielded = False
+                    try:
+                        async for chunk_txt in cls._pump_sync_stream(
+                            loop=loop,
+                            sync_factory=lambda m=g_model: gemini.models.generate_content_stream(
                                 model=m,
                                 contents=full_prompt,
-                                config=genai.types.GenerateContentConfig(temperature=temperature),
+                                config=types.GenerateContentConfig(
+                                    temperature=temperature,
+                                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                                ),
                             ),
-                        ),
-                        timeout=30.0,
-                    )
-                    yielded = False
-                    for chunk in stream:
-                        text = getattr(chunk, "text", None)
-                        if text:
+                            extract_text=lambda chunk: getattr(chunk, "text", None),
+                            timeout_seconds=req_timeout + 2.0,
+                        ):
                             yielded = True
-                            yield text, "gemini"
-                            await asyncio.sleep(0.005)
-                    if yielded:
-                        return
-                except Exception as exc:
-                    logger.warning("Gemini (%s) stream error, trying fallback: %s", g_model, exc)
+                            yield chunk_txt, "gemini"
+                        if yielded:
+                            _record_diag("gemini", "healthy", g_model, 200, None, "Stream OK")
+                            return
+                    except Exception as exc:
+                        err_info = _classify_provider_error("gemini", g_model, exc)
+                        logger.warning("Gemini (%s) stream error [%s]: %s", g_model, err_info["category"], err_info["message"])
+                        _record_diag("gemini", "error", g_model, err_info["http_status"], err_info["category"], err_info["message"])
+                        errors.append(f"Gemini ({g_model}): {err_info['category']}")
+                        if yielded:
+                            # Partial stream already sent to caller; stop instead of mixing answers mid-sentence
+                            return
+                        if err_info["skip_provider"]:
+                            skip_provider = True
+                            break
+                if skip_provider:
+                    continue
 
-        openai_client = cls.get_openai_client()
-        if openai_client:
-            try:
+            elif prov == "openai":
+                openai_client = cls.get_openai_client(timeout_seconds=req_timeout)
+                if not openai_client:
+                    continue
                 api_messages = [{"role": "system", "content": system}]
                 if history:
                     for m in history[-8:]:
                         api_messages.append({"role": m["role"], "content": m["content"][:1500]})
                 api_messages.append({"role": "user", "content": user_prompt})
-                loop = asyncio.get_running_loop()
-                response = await asyncio.wait_for(
-                    loop.run_in_executor(
-                        None,
-                        lambda: openai_client.chat.completions.create(
+                yielded = False
+                try:
+                    async for chunk_txt in cls._pump_sync_stream(
+                        loop=loop,
+                        sync_factory=lambda: openai_client.chat.completions.create(
                             model=settings.OPENAI_MODEL,
                             messages=api_messages,
                             temperature=temperature,
                             stream=True,
                         ),
-                    ),
-                    timeout=30.0,
-                )
-                yielded = False
-                for chunk in response:
-                    delta = chunk.choices[0].delta.content if chunk.choices else None
-                    if delta:
+                        extract_text=lambda chunk: chunk.choices[0].delta.content if chunk.choices else None,
+                        timeout_seconds=req_timeout + 2.0,
+                    ):
                         yielded = True
-                        yield delta, "openai"
-                        await asyncio.sleep(0.005)
-                if yielded:
-                    return
-            except Exception as exc:
-                logger.warning("OpenAI stream error, falling back: %s", exc)
+                        yield chunk_txt, "openai"
+                    if yielded:
+                        _record_diag("openai", "healthy", settings.OPENAI_MODEL, 200, None, "Stream OK")
+                        return
+                except Exception as exc:
+                    err_info = _classify_provider_error("openai", settings.OPENAI_MODEL, exc)
+                    logger.warning("OpenAI stream error [%s]: %s", err_info["category"], err_info["message"])
+                    _record_diag("openai", "error", settings.OPENAI_MODEL, err_info["http_status"], err_info["category"], err_info["message"])
+                    errors.append(f"OpenAI: {err_info['category']} ({err_info['message'][:120]})")
+                    if yielded:
+                        return
 
+        err_summary = "; ".join(errors) if errors else "No AI provider keys configured in backend/.env."
         fallback_msg = (
             "### AI Provider Unavailable\n\n"
-            "No live LLM provider could complete this request right now (check `GEMINI_API_KEY` or `OPENAI_API_KEY` quota/connectivity in `backend/.env`).\n\n"
+            f"No live LLM provider could complete this request right now ({err_summary}).\n\n"
+            "Check `/api/user/providers` or Settings -> Account & Agent Settings to test API keys.\n\n"
             f"**Your prompt:** {user_prompt[:300]}"
         )
         for i in range(0, len(fallback_msg), 24):
@@ -380,6 +850,7 @@ class AIService:
         context_hints: Optional[Dict] = None,
         user_tier: str = "free",
         memory_context: Optional[str] = None,
+        preferred_provider: str = "auto",
     ) -> AsyncGenerator[str, None]:
         intent = cls._detect_intent(message)
         hints = context_hints or {}
@@ -389,7 +860,7 @@ class AIService:
             user_tier=hints.get("tier", user_tier),
             memory_context=memory_context,
         )
-        async for text, provider in cls._stream_prompt(system, message):
+        async for text, provider in cls._stream_prompt(system, message, preferred_provider=preferred_provider):
             yield f"data: {json.dumps({'content': text, 'provider': provider})}\n\n"
         yield "data: [DONE]\n\n"
 
@@ -403,6 +874,7 @@ class AIService:
         context_page: Optional[str] = None,
         user_tier: str = "free",
         double_verify: bool = False,
+        preferred_provider: str = "auto",
     ) -> AsyncGenerator[str, None]:
         intent = cls._detect_intent(user_prompt)
         system = cls._build_system_prompt(
@@ -414,7 +886,12 @@ class AIService:
         )
         collected: List[str] = []
         provider_used = "unavailable"
-        async for text, provider in cls._stream_prompt(system, user_prompt, history=messages):
+        async for text, provider in cls._stream_prompt(
+            system,
+            user_prompt,
+            history=messages,
+            preferred_provider=preferred_provider,
+        ):
             provider_used = provider
             collected.append(text)
             yield f"data: {json.dumps({'content': text, 'provider': provider})}\n\n"
@@ -439,6 +916,7 @@ class AIService:
         instructions: Optional[str] = None,
         double_verify: bool = False,
         memory_context: Optional[str] = None,
+        preferred_provider: str = "auto",
     ) -> AsyncGenerator[str, None]:
         action_norm = (action or "Explain").strip()
         system = (
@@ -474,7 +952,12 @@ class AIService:
 
         collected: List[str] = []
         provider_used = "unavailable"
-        async for text, provider in cls._stream_prompt(system, user_msg, temperature=0.15):
+        async for text, provider in cls._stream_prompt(
+            system,
+            user_msg,
+            temperature=0.15,
+            preferred_provider=preferred_provider,
+        ):
             provider_used = provider
             collected.append(text)
             yield f"data: {json.dumps({'content': text, 'provider': provider})}\n\n"
@@ -494,6 +977,7 @@ class AIService:
         cls,
         template_type: str,
         inputs: Dict[str, str],
+        preferred_provider: str = "auto",
     ) -> AsyncGenerator[str, None]:
         tpl = (template_type or "report").strip().lower()
         topic = inputs.get("topic") or inputs.get("title") or "Technical Workspace Document"
@@ -513,7 +997,12 @@ class AIService:
             f"Context / Details: {details}\n\n"
             "Produce the complete document in clean Markdown."
         )
-        async for text, provider in cls._stream_prompt(system, user_msg, temperature=0.35):
+        async for text, provider in cls._stream_prompt(
+            system,
+            user_msg,
+            temperature=0.35,
+            preferred_provider=preferred_provider,
+        ):
             yield f"data: {json.dumps({'content': text, 'provider': provider})}\n\n"
         yield "data: [DONE]\n\n"
 
@@ -526,6 +1015,7 @@ class AIService:
         history: Optional[List[Dict[str, str]]] = None,
         memory_context: Optional[str] = None,
         double_verify: bool = False,
+        preferred_provider: str = "auto",
     ) -> AsyncGenerator[str, None]:
         """Context-aware IDE coding assistant stream connected to live editor, selection, compiler errors, and workspace files."""
         yield f"data: {json.dumps({'ide_context': ide_meta})}\n\n"
@@ -549,7 +1039,13 @@ class AIService:
 
         collected: List[str] = []
         provider_used = "unavailable"
-        async for text, provider in cls._stream_prompt(system, user_prompt, history=history, temperature=0.15):
+        async for text, provider in cls._stream_prompt(
+            system,
+            user_prompt,
+            history=history,
+            temperature=0.15,
+            preferred_provider=preferred_provider,
+        ):
             provider_used = provider
             collected.append(text)
             yield f"data: {json.dumps({'content': text, 'provider': provider})}\n\n"

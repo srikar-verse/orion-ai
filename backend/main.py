@@ -1,9 +1,12 @@
+import asyncio
 import sys
 import io
 import logging
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
 
 if sys.platform == "win32" and "pytest" not in sys.modules:
     if hasattr(sys.stdout, "buffer") and getattr(sys.stdout, "encoding", "").lower() != "utf-8":
@@ -53,6 +56,33 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(IntegrityError)
+async def integrity_error_handler(request: Request, exc: IntegrityError):
+    logger.warning("Database conflict on %s %s: %s", request.method, request.url.path, exc)
+    return JSONResponse(
+        status_code=409,
+        content={"detail": "Resource conflict or duplicate record.", "code": "conflict"},
+    )
+
+
+@app.exception_handler(asyncio.TimeoutError)
+async def timeout_error_handler(request: Request, exc: asyncio.TimeoutError):
+    logger.warning("Request timed out on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=504,
+        content={"detail": "Upstream request timed out. Please retry.", "code": "gateway_timeout"},
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled error on %s %s: %s", request.method, request.url.path, exc)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error", "code": "internal_error"},
+    )
 
 # Register Routers
 app.include_router(auth.router)

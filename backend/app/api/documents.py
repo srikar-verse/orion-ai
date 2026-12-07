@@ -53,21 +53,9 @@ def extract_file_text(filename: str, file_content: bytes, mime_type: str) -> str
             return f"DOCX text extraction failed: {exc}"
 
     if ext in ("png", "jpg", "jpeg", "webp"):
-        gemini = AIService.get_gemini_client()
-        if gemini:
-            try:
-                from google import genai
-                resp = gemini.models.generate_content(
-                    model=settings.GEMINI_MODEL,
-                    contents=[
-                        genai.types.Part.from_bytes(data=file_content, mime_type=mime_type or f"image/{ext}"),
-                        "Extract all readable text and summarize key technical details from this image faithfully.",
-                    ],
-                )
-                if resp and resp.text:
-                    return resp.text.strip()
-            except Exception as exc:
-                logger.warning("Gemini image OCR failed for %s: %s", safe_name, exc)
+        ocr_text = AIService.extract_image_text(file_content, mime_type or f"image/{ext}")
+        if ocr_text:
+            return ocr_text
         return (
             f"Image '{safe_name}' uploaded ({len(file_content)} bytes), but OCR extraction is unavailable "
             "without an active vision-capable AI provider."

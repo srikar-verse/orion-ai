@@ -1,7 +1,11 @@
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.security import get_current_user, hash_password, verify_password
+from app.core.config import settings
+from app.services.ai_service import AIService
 from app.models.models import (
     User,
     Project,
@@ -119,3 +123,37 @@ def get_user_analytics(
             "memories": memories_count,
         },
     }
+
+
+class ProviderTestRequest(BaseModel):
+    provider: str = "all"
+    gemini_api_key: Optional[str] = None
+    openai_api_key: Optional[str] = None
+
+
+@router.get("/providers")
+def get_provider_diagnostics(current_user: User = Depends(get_current_user)):
+    """Return masked API key status, active models, and safe server configuration diagnostics."""
+    return {
+        "providers": AIService.get_masked_key_summary(),
+        "google_oauth_configured": bool(settings.GOOGLE_CLIENT_ID),
+        "stripe_configured": settings.is_stripe_configured(),
+        "database_backend": "postgresql" if settings.DATABASE_URL.startswith("postgresql") else "sqlite",
+    }
+
+
+@router.post("/providers/test")
+async def test_provider_connections(
+    payload: ProviderTestRequest,
+    current_user: User = Depends(get_current_user),
+):
+    """Run live API connectivity checks for Gemini and/or OpenAI without persisting test keys."""
+    target = (payload.provider or "all").strip().lower()
+    if target not in ("all", "gemini", "openai"):
+        raise HTTPException(status_code=400, detail="Invalid provider. Must be 'all', 'gemini', or 'openai'.")
+    results = await AIService.test_provider_connectivity(
+        provider=target,
+        custom_gemini_key=payload.gemini_api_key,
+        custom_openai_key=payload.openai_api_key,
+    )
+    return {"results": results, "summary": AIService.get_masked_key_summary()}
