@@ -1,6 +1,7 @@
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.security import get_current_user, hash_password, verify_password
@@ -87,21 +88,28 @@ def get_user_analytics(
 ):
     """Real database-backed analytics & summary metrics for Dashboard and Analytics views."""
     usage = UsageService.get_or_create_usage(db, current_user.id)
-    projects_count = db.query(Project).filter(Project.user_id == current_user.id).count()
-    sessions_count = db.query(ChatSession).filter(ChatSession.user_id == current_user.id).count()
+    projects_count = db.query(func.count(Project.id)).filter(Project.user_id == current_user.id).scalar() or 0
+    sessions_count = db.query(func.count(ChatSession.id)).filter(ChatSession.user_id == current_user.id).scalar() or 0
     messages_count = (
-        db.query(ChatMessage)
+        db.query(func.count(ChatMessage.id))
         .join(ChatSession, ChatMessage.session_id == ChatSession.id)
         .filter(ChatSession.user_id == current_user.id)
-        .count()
+        .scalar()
+        or 0
     )
-    tasks = db.query(AgentTask).filter(AgentTask.user_id == current_user.id).all()
-    docs_count = db.query(Document).filter(Document.user_id == current_user.id).count()
-    saved_docs_count = db.query(SavedDocument).filter(SavedDocument.user_id == current_user.id).count()
-    memories_count = db.query(MemoryItem).filter(MemoryItem.user_id == current_user.id).count()
-
-    completed_tasks = sum(1 for t in tasks if t.status in ("COMPLETED", "SUCCESS"))
-    failed_tasks = sum(1 for t in tasks if t.status == "FAILED")
+    task_stats = (
+        db.query(
+            func.count(AgentTask.id),
+            func.coalesce(func.sum(case((AgentTask.status.in_(("COMPLETED", "SUCCESS")), 1), else_=0)), 0),
+            func.coalesce(func.sum(case((AgentTask.status == "FAILED", 1), else_=0)), 0),
+        )
+        .filter(AgentTask.user_id == current_user.id)
+        .one()
+    )
+    total_tasks, completed_tasks, failed_tasks = int(task_stats[0] or 0), int(task_stats[1] or 0), int(task_stats[2] or 0)
+    docs_count = db.query(func.count(Document.id)).filter(Document.user_id == current_user.id).scalar() or 0
+    saved_docs_count = db.query(func.count(SavedDocument.id)).filter(SavedDocument.user_id == current_user.id).scalar() or 0
+    memories_count = db.query(func.count(MemoryItem.id)).filter(MemoryItem.user_id == current_user.id).scalar() or 0
 
     return {
         "usage": {
@@ -115,7 +123,7 @@ def get_user_analytics(
             "projects": projects_count,
             "chat_sessions": sessions_count,
             "chat_messages": messages_count,
-            "agent_tasks": len(tasks),
+            "agent_tasks": total_tasks,
             "completed_tasks": completed_tasks,
             "failed_tasks": failed_tasks,
             "uploaded_documents": docs_count,

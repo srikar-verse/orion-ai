@@ -54,7 +54,11 @@ class Settings:
     else:
         DATABASE_URL = _RAW_DB_URL
 
+    if DATABASE_URL.startswith("postgresql://") and ("supabase.co" in DATABASE_URL or "supabase.com" in DATABASE_URL) and "sslmode=" not in DATABASE_URL:
+        DATABASE_URL += ("&sslmode=require" if "?" in DATABASE_URL else "?sslmode=require")
+
     # CORS
+    FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:3000").strip().rstrip("/")
     _RAW_ORIGINS: str = os.getenv(
         "ALLOWED_ORIGINS",
         "http://localhost:3000,http://127.0.0.1:3000"
@@ -62,6 +66,8 @@ class Settings:
     ALLOWED_ORIGINS: List[str] = [
         o.strip().rstrip("/") for o in _RAW_ORIGINS.split(",") if o.strip() and o.strip() != "*"
     ]
+    if FRONTEND_URL and FRONTEND_URL != "*" and FRONTEND_URL not in ALLOWED_ORIGINS:
+        ALLOWED_ORIGINS.append(FRONTEND_URL)
 
     # AI Providers
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
@@ -83,7 +89,6 @@ class Settings:
     STRIPE_API_KEY: str = os.getenv("STRIPE_API_KEY", "").strip()
     STRIPE_WEBHOOK_SECRET: str = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
     STRIPE_PRICE_ID: str = os.getenv("STRIPE_PRICE_ID", "").strip()
-    FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:3000").strip().rstrip("/")
     ALLOW_DEV_BILLING: bool = _bool_env("ALLOW_DEV_BILLING", default=(not IS_PRODUCTION))
 
     # Workspaces & Sandbox

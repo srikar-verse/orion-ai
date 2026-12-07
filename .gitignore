@@ -24,8 +24,9 @@ htmlcov/
 *.sqlite3
 *.db
 
-# Next.js build output
+# Next.js build output & Netlify local link state
 .next/
+.netlify/
 *.tsbuildinfo
 /out/
 build/

@@ -177,11 +177,9 @@ class ContextManager:
         )
         if project_id is not None:
             q = q.filter(MemoryItem.project_id == project_id)
-        items = q.all()
-        removed = len(items) > 0
-        for item in items:
-            db.delete(item)
+        deleted_count = q.delete(synchronize_session=False)
         db.commit()
+        removed = deleted_count > 0
         remaining = cls.list_memories(db, user_id, project_id=project_id, category="pinned_file")
         return {
             "status": "success" if removed else "not_found",
@@ -194,8 +192,7 @@ class ContextManager:
         q = db.query(MemoryItem).filter(MemoryItem.user_id == user_id, MemoryItem.category == "pinned_file")
         if project_id is not None:
             q = q.filter(MemoryItem.project_id == project_id)
-        for item in q.all():
-            db.delete(item)
+        q.delete(synchronize_session=False)
         db.commit()
         return {"status": "success", "total_context_files": 0}
 
@@ -206,8 +203,9 @@ class ContextManager:
         user_id: int,
         project_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        pinned = cls.list_memories(db, user_id, project_id=project_id, category="pinned_file")
         all_memories = cls.list_memories(db, user_id, project_id=project_id)
+        pinned = [m for m in all_memories if m.category == "pinned_file"]
+        notes = [m for m in all_memories if m.category != "pinned_file"]
         file_list = []
         total_tokens = 0
         for item in pinned:
@@ -221,7 +219,6 @@ class ContextManager:
                 "estimated_tokens": tokens,
             })
 
-        notes = [m for m in all_memories if m.category != "pinned_file"]
         return {
             "total_files": len(file_list),
             "total_memories": len(notes),

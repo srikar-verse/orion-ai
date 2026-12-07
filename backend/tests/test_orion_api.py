@@ -685,3 +685,56 @@ def test_api_key_masking_and_error_classification(client: TestClient):
     assert _classify_provider_error("gemini", "m", TimeoutError("ReadTimeout"))["category"] == "timeout"
     assert _classify_provider_error("gemini", "m", Exception("503 Service Unavailable"))["category"] == "upstream_unavailable"
     assert _classify_provider_error("openai", "m", Exception("ConnectError: getaddrinfo failed"))["category"] == "network_error"
+
+
+def test_postgres_and_sqlite_indexes_and_query_plans(client: TestClient):
+    from sqlalchemy import inspect, text
+    from app.core.database import engine
+
+    insp = inspect(engine)
+    session_indexes = {idx["name"] for idx in insp.get_indexes("chat_sessions")}
+    memory_indexes = {idx["name"] for idx in insp.get_indexes("memories")}
+    task_indexes = {idx["name"] for idx in insp.get_indexes("agent_tasks")}
+    step_indexes = {idx["name"] for idx in insp.get_indexes("agent_execution_steps")}
+
+    assert "ix_chat_sessions_user_updated" in session_indexes
+    assert "ix_memories_user_proj_updated" in memory_indexes
+    assert "ix_memories_pinned_lookup" in memory_indexes
+    assert "ix_agent_tasks_user_created" in task_indexes
+    assert "ix_agent_steps_task_id_id" in step_indexes
+
+    with engine.connect() as conn:
+        plan_rows = conn.execute(
+            text("EXPLAIN QUERY PLAN SELECT id, title FROM chat_sessions WHERE user_id = 1 ORDER BY updated_at DESC LIMIT 20")
+        ).fetchall()
+        plan_text = " ".join(str(r) for r in plan_rows)
+        assert "ix_chat_sessions_user_updated" in plan_text
+
+        pin_rows = conn.execute(
+            text(
+                "EXPLAIN QUERY PLAN SELECT id FROM memories "
+                "WHERE user_id = 1 AND project_id = 1 AND category = 'pinned_file' AND title = 'main.py'"
+            )
+        ).fetchall()
+        pin_text = " ".join(str(r) for r in pin_rows)
+        assert "ix_memories_pinned_lookup" in pin_text
+
+
+def test_supabase_ssl_and_netlify_cors_config(monkeypatch):
+    import importlib
+    import app.core.config as cfg_mod
+
+    monkeypatch.setenv("DATABASE_URL", "postgres://postgres.abc:pw@aws-0-ap-south-1.pooler.supabase.com:6543/postgres")
+    monkeypatch.setenv("FRONTEND_URL", "https://orion.netlify.app/")
+    monkeypatch.setenv("ALLOWED_ORIGINS", "http://localhost:3000")
+    reloaded = importlib.reload(cfg_mod)
+    try:
+        assert reloaded.settings.DATABASE_URL.startswith("postgresql://")
+        assert "sslmode=require" in reloaded.settings.DATABASE_URL
+        assert "https://orion.netlify.app" in reloaded.settings.ALLOWED_ORIGINS
+        assert "http://localhost:3000" in reloaded.settings.ALLOWED_ORIGINS
+    finally:
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.delenv("FRONTEND_URL", raising=False)
+        monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
+        importlib.reload(cfg_mod)

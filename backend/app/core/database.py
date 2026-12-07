@@ -1,5 +1,6 @@
 import logging
-from sqlalchemy import create_engine, inspect, text
+import os
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 from app.core.config import settings
 
@@ -16,10 +17,33 @@ engine_kwargs = {
 if IS_SQLITE:
     engine_kwargs["connect_args"] = {"check_same_thread": False}
 else:
+    # Bounded pooling prevents connection exhaustion on Supabase Postgres / PgBouncer
+    engine_kwargs["pool_size"] = min(max(int(os.getenv("DB_POOL_SIZE", "5")), 1), 30)
+    engine_kwargs["max_overflow"] = min(max(int(os.getenv("DB_MAX_OVERFLOW", "10")), 0), 30)
+    engine_kwargs["pool_timeout"] = 30
     engine_kwargs["pool_pre_ping"] = True
     engine_kwargs["pool_recycle"] = 300
 
 engine = create_engine(DATABASE_URL, **engine_kwargs)
+
+
+@event.listens_for(engine, "connect")
+def _configure_connection(dbapi_conn, connection_record):
+    cur = dbapi_conn.cursor()
+    try:
+        if IS_SQLITE:
+            cur.execute("PRAGMA journal_mode=WAL")
+            cur.execute("PRAGMA synchronous=NORMAL")
+            cur.execute("PRAGMA foreign_keys=ON")
+        else:
+            # Enforce bounded statement & idle-in-transaction timeouts (compatible with PgBouncer session/transaction)
+            cur.execute("SET statement_timeout = '30s'")
+            cur.execute("SET idle_in_transaction_session_timeout = '60s'")
+    except Exception as exc:
+        logger.debug("Connection pragma/timeout tuning skipped: %s", exc)
+    finally:
+        cur.close()
+
 
 SessionLocal = sessionmaker(
     autocommit=False,
@@ -93,10 +117,36 @@ def _safe_add_columns():
         logger.warning("Column migration check warning: %s", exc)
 
 
+def _safe_add_indexes():
+    """Idempotently add composite, foreign-key, and partial indexes for hot Postgres & SQLite queries."""
+    index_ddls = [
+        "CREATE INDEX IF NOT EXISTS ix_users_stripe_sub_active ON users (stripe_subscription_id) WHERE stripe_subscription_id IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS ix_projects_user_updated ON projects (user_id, updated_at DESC)",
+        "CREATE INDEX IF NOT EXISTS ix_agent_tasks_user_created ON agent_tasks (user_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS ix_agent_tasks_user_status ON agent_tasks (user_id, status)",
+        "CREATE INDEX IF NOT EXISTS ix_agent_steps_task_id_id ON agent_execution_steps (task_id, id)",
+        "CREATE INDEX IF NOT EXISTS ix_chat_sessions_user_updated ON chat_sessions (user_id, updated_at DESC)",
+        "CREATE INDEX IF NOT EXISTS ix_chat_sessions_project_id ON chat_sessions (project_id) WHERE project_id IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS ix_chat_messages_session_created_id ON chat_messages (session_id, created_at, id)",
+        "CREATE INDEX IF NOT EXISTS ix_documents_user_created ON documents (user_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS ix_saved_documents_user_created ON saved_documents (user_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS ix_memories_user_proj_updated ON memories (user_id, project_id, updated_at DESC)",
+        "CREATE INDEX IF NOT EXISTS ix_memories_pinned_lookup ON memories (user_id, project_id, title) WHERE category = 'pinned_file'",
+        "CREATE INDEX IF NOT EXISTS ix_reset_tokens_active_lookup ON password_reset_tokens (token_hash, expires_at) WHERE used = 0",
+    ]
+    try:
+        with engine.begin() as conn:
+            for ddl in index_ddls:
+                conn.execute(text(ddl))
+    except Exception as exc:
+        logger.warning("Index migration check warning: %s", exc)
+
+
 def init_db():
     from app.models import models  # noqa: F401
     Base.metadata.create_all(bind=engine)
     _safe_add_columns()
+    _safe_add_indexes()
 
 
 def check_db_health() -> bool:

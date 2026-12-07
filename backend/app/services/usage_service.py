@@ -55,20 +55,32 @@ class UsageService:
 
     @classmethod
     def increment_chat(cls, db: Session, user_id: int) -> None:
-        cls.get_or_create_usage(db, user_id)
-        db.execute(
+        res = db.execute(
             update(UsageRecord)
             .where(UsageRecord.user_id == user_id)
             .values(chat_count=UsageRecord.chat_count + 1)
         )
+        if res.rowcount == 0:
+            cls.get_or_create_usage(db, user_id)
+            db.execute(
+                update(UsageRecord)
+                .where(UsageRecord.user_id == user_id)
+                .values(chat_count=UsageRecord.chat_count + 1)
+            )
         db.commit()
 
     @classmethod
     def increment_upload(cls, db: Session, user_id: int) -> None:
-        cls.get_or_create_usage(db, user_id)
-        db.execute(
+        res = db.execute(
             update(UsageRecord)
             .where(UsageRecord.user_id == user_id)
             .values(upload_count=UsageRecord.upload_count + 1)
         )
+        if res.rowcount == 0:
+            cls.get_or_create_usage(db, user_id)
+            db.execute(
+                update(UsageRecord)
+                .where(UsageRecord.user_id == user_id)
+                .values(upload_count=UsageRecord.upload_count + 1)
+            )
         db.commit()

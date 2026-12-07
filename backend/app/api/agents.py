@@ -1,7 +1,7 @@
 from typing import List
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.models import User, AgentTask
@@ -43,13 +43,16 @@ async def orchestrate_task(
 
 @router.get("/tasks", response_model=List[AgentTaskResponse])
 def get_agent_tasks(
+    limit: int = Query(50, ge=1, le=200),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     return (
         db.query(AgentTask)
+        .options(selectinload(AgentTask.steps))
         .filter(AgentTask.user_id == current_user.id)
         .order_by(AgentTask.created_at.desc())
+        .limit(limit)
         .all()
     )
 
@@ -62,6 +65,7 @@ def get_agent_task_details(
 ):
     task = (
         db.query(AgentTask)
+        .options(selectinload(AgentTask.steps))
         .filter(AgentTask.id == task_id, AgentTask.user_id == current_user.id)
         .first()
     )
