@@ -96,9 +96,9 @@ export default function OrionAssistant() {
   };
 
   return (
-    <div className="fixed bottom-5 right-5 z-40">
+    <div className="fixed bottom-3 right-3 sm:bottom-5 sm:right-5 z-40">
       {isOpen ? (
-        <div className="w-[360px] sm:w-[400px] h-[500px] bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl shadow-2xl flex flex-col overflow-hidden">
+        <div className="w-[calc(100vw-1.5rem)] sm:w-[400px] max-w-[400px] h-[min(75dvh,500px)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl shadow-2xl flex flex-col overflow-hidden">
           <div className="h-12 px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] flex items-center justify-between shrink-0">
             <div className="flex items-center gap-2">
               <MessageSquare className="w-4 h-4 text-blue-400" />

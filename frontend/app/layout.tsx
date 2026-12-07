@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { ThemeProvider } from "../context/ThemeContext";
 import { AuthProvider } from "../context/AuthContext";
 import { Toaster } from "react-hot-toast";
@@ -8,6 +8,12 @@ export const metadata: Metadata = {
   title: "Orion AI — Intelligent Software Development Workspace",
   description:
     "AI-powered development environment with multi-agent orchestration, coding diagnostics, project workspace, and persistent memory.",
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  maximumScale: 5,
 };
 
 export default function RootLayout({

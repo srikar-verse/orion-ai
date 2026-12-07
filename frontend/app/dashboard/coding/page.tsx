@@ -146,6 +146,7 @@ function CodingIdeInner() {
   // Layout Panes
   const [showExplorer, setShowExplorer] = useState(true);
   const [showAssistant, setShowAssistant] = useState(true);
+  const [mobilePane, setMobilePane] = useState<"files" | "editor" | "ai">("editor");
 
   // HTML Live Preview
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -243,6 +244,7 @@ function CodingIdeInner() {
           : detectFileLanguage(filePath, content);
         setDetectedSpec(detected);
         loadRunConfig(pid, filePath);
+        setMobilePane("editor");
       } catch (err: any) {
         toast.error(err.message || `Failed to read ${filePath}`);
       }
@@ -880,6 +882,7 @@ function CodingIdeInner() {
 
   const triggerAiErrorAction = (fixMode: boolean) => {
     setShowAssistant(true);
+    setMobilePane("ai");
     const promptText = fixMode
       ? `Fix this error in ${activeFilePath || "the active file"} and provide the complete corrected file so I can review the diff.`
       : `Explain the current compiler/runtime error in plain language and why it occurred.`;
@@ -1017,7 +1020,7 @@ function CodingIdeInner() {
         : "Run";
 
   return (
-    <div className="flex flex-col h-[calc(100vh-3.25rem)] overflow-hidden bg-[var(--bg-canvas)]">
+    <div className="flex flex-col h-[calc(100dvh-3.25rem)] overflow-hidden bg-[var(--bg-canvas)]">
       {/* Top IDE Toolbar */}
       <div className="min-h-11 px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2">
@@ -1196,11 +1199,37 @@ function CodingIdeInner() {
         </div>
       </div>
 
+      {/* Mobile IDE Pane Switcher (keeps Editor/Files/AI Chat clean on phones) */}
+      <div className="flex md:hidden border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs shrink-0">
+        {([
+          { id: "files", label: "Files" },
+          { id: "editor", label: "Code Editor" },
+          { id: "ai", label: "AI Chat" },
+        ] as const).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setMobilePane(tab.id)}
+            className={`flex-1 py-2 font-medium border-b-2 transition-colors ${
+              mobilePane === tab.id
+                ? "border-blue-500 text-blue-400 bg-blue-500/5"
+                : "border-transparent text-[var(--text-secondary)]"
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
       {/* Main 3-Pane IDE Body */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* Left Explorer */}
-        {showExplorer && (
-          <aside className="w-48 lg:w-52 shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col">
+        {(showExplorer || mobilePane === "files") && (
+          <aside
+            className={`${mobilePane === "files" ? "flex w-full" : "hidden"} ${
+              showExplorer ? "md:flex md:w-48 lg:w-52" : "md:hidden"
+            } shrink-0 md:border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] flex-col`}
+          >
             <div className="px-3 py-2 border-b border-[var(--border-subtle)] flex items-center justify-between">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                 Explorer
@@ -1277,7 +1306,7 @@ function CodingIdeInner() {
         )}
 
         {/* Center Editor + Split Preview + Bottom 5-Tab Panel */}
-        <div className="flex-1 flex flex-col min-w-0">
+        <div className={`${mobilePane === "editor" ? "flex" : "hidden md:flex"} flex-1 flex-col min-w-0`}>
           {/* Open File Tabs */}
           <div className="h-9 bg-[var(--bg-elevated)] border-b border-[var(--border-subtle)] flex items-center overflow-x-auto shrink-0">
             {openTabs.map((tab) => {
@@ -1437,22 +1466,24 @@ function CodingIdeInner() {
         </div>
 
         {/* Right Context-Aware Resizable AI Coding Assistant */}
-        {showAssistant && (
-          <IdeAiChatPanel
-            ref={aiChatRef}
-            projectId={projectId}
-            activeFilePath={activeFilePath}
-            languageLabel={effectiveSpec.label}
-            code={code}
-            selection={selection}
-            cursorPos={cursorPos}
-            openTabs={openTabs.map((t) => t.path)}
-            execResult={execResult}
-            problems={problems}
-            onInsertCode={handleInsertAiCode}
-            onCreateNewFile={handleCreateFileFromAi}
-            onReviewApplyDiff={handleReviewApplyDiffFromAi}
-          />
+        {(showAssistant || mobilePane === "ai") && (
+          <div className={`${mobilePane === "ai" ? "flex w-full" : "hidden"} ${showAssistant ? "md:flex md:w-auto" : "md:hidden"} min-h-0`}>
+            <IdeAiChatPanel
+              ref={aiChatRef}
+              projectId={projectId}
+              activeFilePath={activeFilePath}
+              languageLabel={effectiveSpec.label}
+              code={code}
+              selection={selection}
+              cursorPos={cursorPos}
+              openTabs={openTabs.map((t) => t.path)}
+              execResult={execResult}
+              problems={problems}
+              onInsertCode={handleInsertAiCode}
+              onCreateNewFile={handleCreateFileFromAi}
+              onReviewApplyDiff={handleReviewApplyDiffFromAi}
+            />
+          </div>
         )}
       </div>
 

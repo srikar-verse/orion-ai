@@ -225,6 +225,7 @@ const IdeAiChatPanel = forwardRef<IdeAiChatPanelHandle, IdeAiChatPanelProps>(
     ref
   ) => {
     const [width, setWidth] = useState<number>(350);
+    const [isMobile, setIsMobile] = useState<boolean>(false);
     const isDraggingRef = useRef(false);
     const [messages, setMessages] = useState<IdeChatMessage[]>([]);
     const [input, setInput] = useState("");
@@ -233,12 +234,16 @@ const IdeAiChatPanel = forwardRef<IdeAiChatPanelHandle, IdeAiChatPanelProps>(
     const abortRef = useRef<AbortController | null>(null);
     const scrollRef = useRef<HTMLDivElement>(null);
 
-    // Load persisted width & per-project chat history
+    // Track viewport width for phone layouts + load persisted width
     useEffect(() => {
+      const syncMobile = () => setIsMobile(window.innerWidth < 768);
+      syncMobile();
+      window.addEventListener("resize", syncMobile);
       try {
         const savedWidth = Number(localStorage.getItem("orion_ide_chat_width"));
         if (savedWidth >= 280 && savedWidth <= 640) setWidth(savedWidth);
       } catch {}
+      return () => window.removeEventListener("resize", syncMobile);
     }, []);
 
     useEffect(() => {
@@ -429,16 +434,16 @@ const IdeAiChatPanel = forwardRef<IdeAiChatPanelHandle, IdeAiChatPanelProps>(
 
     return (
       <aside
-        style={{ width: `${width}px` }}
-        className="relative shrink-0 border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col min-h-0 overflow-hidden"
+        style={{ width: isMobile ? "100%" : `${width}px` }}
+        className="relative w-full md:w-auto max-w-full shrink-0 md:border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col min-h-0 overflow-hidden"
       >
-        {/* Left Drag Resize Handle */}
+        {/* Left Drag Resize Handle (Desktop) */}
         <div
           onMouseDown={() => {
             isDraggingRef.current = true;
           }}
           title="Drag to resize AI panel"
-          className="absolute left-0 top-0 bottom-0 w-1 cursor-col-resize hover:bg-blue-500/60 transition-colors z-10"
+          className="hidden md:block absolute left-0 top-0 bottom-0 w-1 cursor-col-resize hover:bg-blue-500/60 transition-colors z-10"
         />
 
         {/* Panel Header */}
