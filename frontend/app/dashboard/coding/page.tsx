@@ -938,8 +938,8 @@ function CodingIdeInner() {
           onClick={() => openFile(node.path)}
           style={{ paddingLeft: `${18 + depth * 12}px` }}
           className={`group flex items-center justify-between py-1.5 pr-2 rounded cursor-pointer text-xs ${isActive
-              ? "bg-blue-600/15 text-[var(--text-primary)]"
-              : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+            ? "bg-blue-600/15 text-[var(--text-primary)]"
+            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             }`}
         >
           <div className="flex items-center gap-1.5 min-w-0">
@@ -1210,25 +1210,32 @@ function CodingIdeInner() {
             key={tab.id}
             type="button"
             onClick={() => setMobilePane(tab.id)}
-            className={`flex-1 py-2 font-medium border-b-2 transition-colors ${
-              mobilePane === tab.id
+            className={`flex-1 py-2 font-medium border-b-2 transition-colors ${mobilePane === tab.id
                 ? "border-blue-500 text-blue-400 bg-blue-500/5"
                 : "border-transparent text-[var(--text-secondary)]"
-            }`}
+              }`}
           >
             {tab.label}
           </button>
         ))}
       </div>
 
+      {/* Honest Cloud Sandbox Notice when server-side remote execution is disabled */}
+      {runConfig?.capability && runConfig.capability.execution_enabled === false && (
+        <div className="px-3 py-1.5 bg-amber-500/10 border-b border-amber-500/25 text-[11px] text-amber-300 flex items-center justify-between gap-2 shrink-0">
+          <span>
+            Public Cloud Mode: Remote OS compiler/terminal execution is disabled for security. File editing, AST syntax checks, live HTML/CSS/JS Preview, and AI Coding Assistant remain active.
+          </span>
+        </div>
+      )}
+
       {/* Main 3-Pane IDE Body */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* Left Explorer */}
         {(showExplorer || mobilePane === "files") && (
           <aside
-            className={`${mobilePane === "files" ? "flex w-full" : "hidden"} ${
-              showExplorer ? "md:flex md:w-48 lg:w-52" : "md:hidden"
-            } shrink-0 md:border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] flex-col`}
+            className={`${mobilePane === "files" ? "flex w-full" : "hidden"} ${showExplorer ? "md:flex md:w-48 lg:w-52" : "md:hidden"
+              } shrink-0 md:border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] flex-col`}
           >
             <div className="px-3 py-2 border-b border-[var(--border-subtle)] flex items-center justify-between">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
@@ -1316,8 +1323,8 @@ function CodingIdeInner() {
                   key={tab.path}
                   onClick={() => openFile(tab.path)}
                   className={`h-full px-3 flex items-center gap-2 text-xs font-mono cursor-pointer border-r border-[var(--border-subtle)] shrink-0 ${activeFilePath === tab.path
-                      ? "bg-[var(--bg-canvas)] text-[var(--text-primary)] border-t-2 border-t-blue-500"
-                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                    ? "bg-[var(--bg-canvas)] text-[var(--text-primary)] border-t-2 border-t-blue-500"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                     }`}
                 >
                   <span className={`text-[9px] font-bold ${tabSpec.colorClass}`}>{tabSpec.shortTag}</span>

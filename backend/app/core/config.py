@@ -101,6 +101,9 @@ class Settings:
     SANDBOX_CPU_LIMIT: str = os.getenv("SANDBOX_CPU_LIMIT", "0.5")
     ENABLE_LOCAL_EXECUTION: bool = _bool_env("ENABLE_LOCAL_EXECUTION", default=(not IS_PRODUCTION))
     EXECUTION_MAX_OUTPUT_CHARS: int = int(os.getenv("EXECUTION_MAX_OUTPUT_CHARS", "32768"))
+    RATE_LIMIT_ENABLED: bool = _bool_env("RATE_LIMIT_ENABLED", default=True)
+    AUTH_RATE_LIMIT_PER_MIN: int = int(os.getenv("AUTH_RATE_LIMIT_PER_MIN", "30"))
+    API_RATE_LIMIT_PER_MIN: int = int(os.getenv("API_RATE_LIMIT_PER_MIN", "180"))
 
     @classmethod
     def is_stripe_configured(cls) -> bool:

@@ -738,3 +738,24 @@ def test_supabase_ssl_and_netlify_cors_config(monkeypatch):
         monkeypatch.delenv("FRONTEND_URL", raising=False)
         monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
         importlib.reload(cfg_mod)
+
+
+def test_ip_rate_limit_middleware(client: TestClient, monkeypatch):
+    from app.core.config import settings
+    import main as main_mod
+
+    monkeypatch.setattr(settings, "AUTH_RATE_LIMIT_PER_MIN", 3)
+    with main_mod._RATE_LOCK:
+        main_mod._RATE_BUCKETS.clear()
+
+    try:
+        for _ in range(3):
+            res = client.get("/api/auth/google/status")
+            assert res.status_code == 200
+        blocked = client.get("/api/auth/google/status")
+        assert blocked.status_code == 429
+        assert blocked.json()["code"] == "rate_limit_exceeded"
+        assert "Retry-After" in blocked.headers
+    finally:
+        with main_mod._RATE_LOCK:
+            main_mod._RATE_BUCKETS.clear()

@@ -2,6 +2,9 @@ import asyncio
 import sys
 import io
 import logging
+import threading
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,6 +17,7 @@ if sys.platform == "win32" and "pytest" not in sys.modules:
     if hasattr(sys.stderr, "buffer") and getattr(sys.stderr, "encoding", "").lower() != "utf-8":
         sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
+import app.core.config as app_config
 from app.core.config import settings
 from app.core.database import init_db, check_db_health
 from app.services.ai_service import AIService
@@ -56,6 +60,45 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: dict[str, deque] = defaultdict(deque)
+
+
+@app.middleware("http")
+async def ip_rate_limit_middleware(request: Request, call_next):
+    cfg = app_config.settings
+    path = request.url.path
+    if not cfg.RATE_LIMIT_ENABLED or request.method == "OPTIONS" or not path.startswith("/api/"):
+        return await call_next(request)
+
+    forwarded = request.headers.get("x-forwarded-for", "")
+    client_ip = (forwarded.split(",")[0].strip() if forwarded else None) or (
+        request.client.host if request.client else "unknown"
+    )
+    is_auth = path.startswith("/api/auth/")
+    bucket_key = f"{'auth' if is_auth else 'api'}:{client_ip}"
+    limit = cfg.AUTH_RATE_LIMIT_PER_MIN if is_auth else cfg.API_RATE_LIMIT_PER_MIN
+    now = time.monotonic()
+
+    if limit > 0:
+        with _RATE_LOCK:
+            q = _RATE_BUCKETS[bucket_key]
+            while q and (now - q[0]) >= 60.0:
+                q.popleft()
+            if len(q) >= limit:
+                retry_after = max(1, int(60.0 - (now - q[0])))
+                return JSONResponse(
+                    status_code=429,
+                    headers={"Retry-After": str(retry_after)},
+                    content={
+                        "detail": "Rate limit exceeded. Please wait before sending more requests.",
+                        "code": "rate_limit_exceeded",
+                    },
+                )
+            q.append(now)
+
+    return await call_next(request)
 
 
 @app.exception_handler(IntegrityError)
