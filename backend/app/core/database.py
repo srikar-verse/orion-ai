@@ -39,6 +39,8 @@ def _configure_connection(dbapi_conn, connection_record):
             # Enforce bounded statement & idle-in-transaction timeouts (compatible with PgBouncer session/transaction)
             cur.execute("SET statement_timeout = '30s'")
             cur.execute("SET idle_in_transaction_session_timeout = '60s'")
+            if getattr(dbapi_conn, "autocommit", True) is False:
+                dbapi_conn.commit()
     except Exception as exc:
         logger.debug("Connection pragma/timeout tuning skipped: %s", exc)
     finally:

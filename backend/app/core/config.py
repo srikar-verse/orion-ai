@@ -54,7 +54,7 @@ class Settings:
     else:
         DATABASE_URL = _RAW_DB_URL
 
-    if DATABASE_URL.startswith("postgresql://") and ("supabase.co" in DATABASE_URL or "supabase.com" in DATABASE_URL) and "sslmode=" not in DATABASE_URL:
+    if DATABASE_URL.startswith(("postgresql://", "postgresql+psycopg://", "postgresql+psycopg2://")) and ("supabase.co" in DATABASE_URL or "supabase.com" in DATABASE_URL) and "sslmode=" not in DATABASE_URL:
         DATABASE_URL += ("&sslmode=require" if "?" in DATABASE_URL else "?sslmode=require")
 
     # CORS
