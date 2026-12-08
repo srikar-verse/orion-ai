@@ -19,7 +19,7 @@ if sys.platform == "win32" and "pytest" not in sys.modules:
 
 import app.core.config as app_config
 from app.core.config import settings
-from app.core.database import init_db, check_db_health
+from app.core.database import init_db, check_db_health, check_db_diagnostics
 from app.services.ai_service import AIService
 from app.services.sandbox_service import SandboxService
 from app.api import (
@@ -154,14 +154,15 @@ def read_root():
 @app.get("/health")
 def health_check():
     """Structured health endpoint probing DB, AI provider configuration, and sandbox readiness."""
-    db_ok = check_db_health()
+    db_diag = check_db_diagnostics()
+    db_ok = db_diag["connected"]
     ai_status = AIService.get_provider_status()
     sandbox_status = SandboxService.get_status()
     return {
         "status": "healthy" if db_ok else "degraded",
         "version": settings.APP_VERSION,
         "environment": settings.ENVIRONMENT,
-        "database": {"connected": db_ok},
+        "database": db_diag,
         "ai_providers": ai_status,
         "sandbox": {
             "mode": sandbox_status["sandbox_mode"],

@@ -733,11 +733,48 @@ def test_supabase_ssl_and_netlify_cors_config(monkeypatch):
         assert "sslmode=require" in reloaded.settings.DATABASE_URL
         assert "https://orion.netlify.app" in reloaded.settings.ALLOWED_ORIGINS
         assert "http://localhost:3000" in reloaded.settings.ALLOWED_ORIGINS
+
+        sqla_url = reloaded.settings.get_sqlalchemy_database_url()
+        assert sqla_url.startswith("postgresql+psycopg://")
+        assert "sslmode=require" in sqla_url
     finally:
         monkeypatch.delenv("DATABASE_URL", raising=False)
         monkeypatch.delenv("FRONTEND_URL", raising=False)
         monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
         importlib.reload(cfg_mod)
+
+
+def test_database_url_validation_and_diagnostics(monkeypatch):
+    import importlib
+    import pytest as _pytest
+    import app.core.config as cfg_mod
+    from app.core.database import check_db_diagnostics, _sanitize_db_error
+
+    # Placeholder rejection
+    with _pytest.raises(RuntimeError, match="unreplaced placeholder"):
+        cfg_mod.Settings.get_sqlalchemy_database_url(
+            "postgresql://postgres.ref:[YOUR-DATABASE-PASSWORD]@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres"
+        )
+
+    # Secret redaction in diagnostic helper
+    redacted = _sanitize_db_error(Exception("postgresql://postgres.ref:SuperSecretPw123@host:5432/postgres failed"))
+    assert "SuperSecretPw123" not in redacted
+    assert "***@" in redacted
+
+    # Production requires DATABASE_URL (no silent SQLite fallback)
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("DATABASE_URL", "")
+    try:
+        with _pytest.raises(RuntimeError, match="DATABASE_URL environment variable is missing"):
+            importlib.reload(cfg_mod)
+    finally:
+        monkeypatch.setenv("ENVIRONMENT", "development")
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        importlib.reload(cfg_mod)
+
+    diag = check_db_diagnostics()
+    assert diag["connected"] is True
+    assert diag["dialect"] == "sqlite"
 
 
 def test_ip_rate_limit_middleware(client: TestClient, monkeypatch):

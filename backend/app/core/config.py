@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import logging
 from typing import List
@@ -38,11 +39,20 @@ class Settings:
     ALLOW_DEMO_AUTH: bool = _bool_env("ALLOW_DEMO_AUTH", default=False)
 
     # Database
-    _RAW_DB_URL: str = os.getenv("DATABASE_URL", "").strip()
+    _RAW_DB_URL: str = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
     if not _RAW_DB_URL:
+        if IS_PRODUCTION:
+            raise RuntimeError(
+                "DATABASE_URL environment variable is missing in production mode. "
+                "Set DATABASE_URL to your Supabase PostgreSQL URI (e.g. postgresql://postgres.<project-ref>:<password>@...pooler.supabase.com:5432/postgres?sslmode=require)."
+            )
         DATABASE_URL: str = f"sqlite:///{os.path.join(BACKEND_DIR, 'orion_ai.db').replace(os.sep, '/')}"
     elif _RAW_DB_URL.startswith("postgres://"):
         DATABASE_URL = _RAW_DB_URL.replace("postgres://", "postgresql://", 1)
+    elif _RAW_DB_URL.startswith("postgres+psycopg://"):
+        DATABASE_URL = _RAW_DB_URL.replace("postgres+psycopg://", "postgresql+psycopg://", 1)
+    elif _RAW_DB_URL.startswith("postgres+psycopg2://"):
+        DATABASE_URL = _RAW_DB_URL.replace("postgres+psycopg2://", "postgresql+psycopg2://", 1)
     elif _RAW_DB_URL.startswith("sqlite:///") and not _RAW_DB_URL.startswith("sqlite:////"):
         # Resolve relative sqlite path deterministically against BACKEND_DIR
         rel_db = _RAW_DB_URL[len("sqlite:///"):]
@@ -56,6 +66,51 @@ class Settings:
 
     if DATABASE_URL.startswith(("postgresql://", "postgresql+psycopg://", "postgresql+psycopg2://")) and ("supabase.co" in DATABASE_URL or "supabase.com" in DATABASE_URL) and "sslmode=" not in DATABASE_URL:
         DATABASE_URL += ("&sslmode=require" if "?" in DATABASE_URL else "?sslmode=require")
+
+    @classmethod
+    def get_sqlalchemy_database_url(cls, db_url: str | None = None) -> str:
+        """Validate DATABASE_URL cleanly and route PostgreSQL URLs to the installed psycopg v3 driver."""
+        from sqlalchemy.engine.url import make_url
+
+        candidate = (cls.DATABASE_URL if db_url is None else db_url).strip().strip('"').strip("'")
+        if not candidate:
+            raise RuntimeError("DATABASE_URL is empty. Configure DATABASE_URL before initializing SQLAlchemy.")
+
+        for placeholder in ("[YOUR-DATABASE-PASSWORD]", "[PASSWORD]", "<PASSWORD>", "<YOUR_PASSWORD>"):
+            if placeholder in candidate:
+                raise RuntimeError(
+                    f"DATABASE_URL still contains the unreplaced placeholder '{placeholder}'. "
+                    "Replace it with your real URL-encoded Supabase database password."
+                )
+
+        if candidate.startswith("postgres://"):
+            candidate = candidate.replace("postgres://", "postgresql://", 1)
+
+        try:
+            parsed = make_url(candidate)
+        except Exception as exc:
+            raise RuntimeError(
+                "Invalid DATABASE_URL format. Verify syntax and URL-encode any special characters in the password: "
+                f"{exc.__class__.__name__}"
+            ) from None
+
+        drivername = parsed.drivername or ""
+        if drivername.startswith("postgresql") and not drivername.startswith("sqlite"):
+            has_psycopg = importlib.util.find_spec("psycopg") is not None
+            has_psycopg2 = importlib.util.find_spec("psycopg2") is not None
+            if drivername in ("postgresql", "postgresql+psycopg2"):
+                if has_psycopg:
+                    candidate = "postgresql+psycopg://" + candidate.split("://", 1)[1]
+                elif not has_psycopg2:
+                    raise RuntimeError(
+                        "No PostgreSQL DBAPI driver installed. Add 'psycopg[binary]' to requirements.txt."
+                    )
+            elif drivername == "postgresql+psycopg" and not has_psycopg:
+                raise RuntimeError(
+                    "DATABASE_URL requests psycopg (v3), but 'psycopg' is not installed. Add 'psycopg[binary]' to requirements.txt."
+                )
+
+        return candidate
 
     # CORS
     FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:3000").strip().rstrip("/")

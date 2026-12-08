@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 from app.core.config import settings
@@ -7,7 +8,8 @@ from app.core.config import settings
 logger = logging.getLogger("orion.db")
 
 DATABASE_URL = settings.DATABASE_URL
-IS_SQLITE = DATABASE_URL.startswith("sqlite")
+ENGINE_DATABASE_URL = settings.get_sqlalchemy_database_url()
+IS_SQLITE = ENGINE_DATABASE_URL.startswith("sqlite")
 
 engine_kwargs = {
     "echo": False,
@@ -24,7 +26,7 @@ else:
     engine_kwargs["pool_pre_ping"] = True
     engine_kwargs["pool_recycle"] = 300
 
-engine = create_engine(DATABASE_URL, **engine_kwargs)
+engine = create_engine(ENGINE_DATABASE_URL, **engine_kwargs)
 
 
 @event.listens_for(engine, "connect")
@@ -144,18 +146,47 @@ def _safe_add_indexes():
         logger.warning("Index migration check warning: %s", exc)
 
 
+def _sanitize_db_error(exc: Exception) -> str:
+    """Redact credentials in any database exception text before logging or exposing diagnostics."""
+    msg = re.sub(r"(postgres(?:ql)?(?:\+\w+)?://[^:\s]+:)[^@\s]+@", r"\1***@", str(exc))
+    return msg[:300]
+
+
 def init_db():
+    """Safely initialize missing tables, columns, and indexes without deleting existing rows."""
     from app.models import models  # noqa: F401
-    Base.metadata.create_all(bind=engine)
+    try:
+        Base.metadata.create_all(bind=engine)
+    except Exception as exc:
+        safe_msg = _sanitize_db_error(exc)
+        logger.error("Database initialization failed (%s): %s", engine.dialect.name, safe_msg)
+        if not IS_SQLITE and ("EINVALIDUSERINFO" in safe_msg or "password authentication" in safe_msg):
+            logger.error(
+                "Supabase connection hint: verify DATABASE_URL uses username 'postgres.<project-ref>', "
+                "URL-encoded password, IPv4 Session Pooler host, and '?sslmode=require'."
+            )
+        raise
     _safe_add_columns()
     _safe_add_indexes()
 
 
-def check_db_health() -> bool:
+def check_db_diagnostics() -> dict:
+    """Return structured, secret-free database connectivity diagnostics for /health."""
+    info = {
+        "connected": False,
+        "dialect": engine.dialect.name,
+        "driver": engine.dialect.driver,
+    }
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
-        return True
+        info["connected"] = True
     except Exception as exc:
-        logger.error("Database health check failed: %s", exc)
-        return False
+        safe_msg = _sanitize_db_error(exc)
+        logger.error("Database health check failed: %s", safe_msg)
+        info["error"] = safe_msg
+    return info
+
+
+def check_db_health() -> bool:
+    return bool(check_db_diagnostics()["connected"])

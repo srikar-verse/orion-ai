@@ -24,7 +24,7 @@ Render Backend API (FastAPI + Uvicorn + IP Rate Limiting)
 
 - **Frontend:** Next.js 14 (App Router), React 18, TypeScript, Tailwind CSS v4, Monaco Editor, React Markdown, Lucide Icons (`frontend/`)
 - **Backend:** Python 3.13, FastAPI, Uvicorn, SQLAlchemy 2.0, Pydantic v2, PyJWT, Bcrypt (`backend/`)
-- **Database:** SQLite (local dev) / **Supabase PostgreSQL** (`psycopg2-binary`, bounded connection pooling, composite & partial indexes)
+- **Database:** SQLite (local dev) / **Supabase PostgreSQL** (`psycopg[binary]`, bounded connection pooling, composite & partial indexes)
 - **AI Providers:** Google Gemini (`google-genai`: `gemini-3.5-flash-lite` primary, `gemini-3.1-flash-lite` secondary) + optional OpenAI fallback & Double-Engine Verification
 - **Hosting Targets:** Netlify (frontend), Render / Docker (backend), Supabase (PostgreSQL)
 
