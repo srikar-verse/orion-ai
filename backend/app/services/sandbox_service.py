@@ -8,6 +8,7 @@ import time
 import uuid
 from typing import Dict, Any, Optional
 from app.core.config import settings
+from app.services.judge0_service import Judge0Service
 
 
 LANGUAGE_DOCKER_IMAGES = {
@@ -36,67 +37,73 @@ class SandboxService:
     def get_status(cls, force_refresh: bool = False) -> Dict[str, Any]:
         now = time.time()
         local_enabled = (not settings.IS_PRODUCTION) and settings.ENABLE_LOCAL_EXECUTION
-        if not force_refresh and (now - cls._docker_checked_at) < 30:
-            docker_enabled = cls._docker_available and settings.SANDBOX_MODE == "docker"
-            return {
-                "sandbox_mode": settings.SANDBOX_MODE,
-                "execution_enabled": docker_enabled,
-                "local_execution_enabled": local_enabled,
-                "effective_execution_enabled": docker_enabled or local_enabled,
-                "docker_available": cls._docker_available,
-                "reason": cls._docker_reason,
-                "limits": {
-                    "timeout_seconds": settings.SANDBOX_TIMEOUT_SECONDS,
-                    "memory_limit": settings.SANDBOX_MEMORY_LIMIT,
-                    "cpu_limit": settings.SANDBOX_CPU_LIMIT,
-                    "network": "disabled (--network none)",
-                },
-            }
+        judge0_configured = Judge0Service.is_configured()
+        judge0_active = judge0_configured and (settings.IS_PRODUCTION or settings.SANDBOX_MODE == "judge0")
 
-        cls._docker_checked_at = now
-        docker_bin = shutil.which("docker")
-        if not docker_bin:
-            cls._docker_available = False
-            cls._docker_reason = (
-                "Trusted local development execution is active; Docker container sandbox is unavailable (Docker CLI not installed)."
-                if local_enabled
-                else "Isolated sandbox execution is disabled: Docker CLI/daemon is not installed on this host. Static syntax & AST validation remain active."
-            )
-        else:
-            try:
-                proc = subprocess.run(
-                    [docker_bin, "info"],
-                    capture_output=True,
-                    text=True,
-                    timeout=4,
-                )
-                if proc.returncode == 0:
-                    cls._docker_available = True
-                    cls._docker_reason = "Docker container sandbox is online and ready."
-                else:
-                    cls._docker_available = False
-                    cls._docker_reason = (
-                        "Docker CLI found, but the Docker daemon is not running. Trusted local runner active."
-                        if local_enabled
-                        else "Docker CLI found, but the Docker daemon is not running. Start Docker to enable isolated code execution."
-                    )
-            except Exception as exc:
+        if force_refresh or (now - cls._docker_checked_at) >= 30:
+            cls._docker_checked_at = now
+            docker_bin = shutil.which("docker")
+            if not docker_bin:
                 cls._docker_available = False
-                cls._docker_reason = f"Docker daemon probe failed: {exc}"
+                cls._docker_reason = (
+                    "Docker container sandbox is online."
+                    if False
+                    else (
+                        "Isolated cloud sandbox execution active via Judge0 CE."
+                        if judge0_active
+                        else (
+                            "Trusted local development execution is active; Docker container sandbox is unavailable (Docker CLI not installed)."
+                            if local_enabled
+                            else "Isolated sandbox execution is disabled: Docker CLI/daemon is not installed and Judge0 is unconfigured. Static syntax & AST validation remain active."
+                        )
+                    )
+                )
+            else:
+                try:
+                    proc = subprocess.run(
+                        [docker_bin, "info"],
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                    )
+                    if proc.returncode == 0:
+                        cls._docker_available = True
+                        cls._docker_reason = "Docker container sandbox is online and ready."
+                    else:
+                        cls._docker_available = False
+                        cls._docker_reason = (
+                            "Isolated cloud sandbox execution active via Judge0 CE."
+                            if judge0_active
+                            else (
+                                "Docker CLI found, but the Docker daemon is not running. Trusted local runner active."
+                                if local_enabled
+                                else "Docker CLI found, but the Docker daemon is not running and Judge0 is unconfigured."
+                            )
+                        )
+                except Exception as exc:
+                    cls._docker_available = False
+                    cls._docker_reason = f"Docker daemon probe failed: {exc}"
 
         docker_enabled = cls._docker_available and settings.SANDBOX_MODE == "docker"
+        mode_active = "docker" if docker_enabled else ("judge0" if judge0_active else settings.SANDBOX_MODE)
+        execution_enabled = docker_enabled or judge0_active
+        reason = cls._docker_reason
+        if not docker_enabled and judge0_active:
+            reason = "Isolated cloud execution active via Judge0 sandbox."
+
         return {
-            "sandbox_mode": settings.SANDBOX_MODE,
-            "execution_enabled": docker_enabled,
+            "sandbox_mode": mode_active,
+            "execution_enabled": execution_enabled,
             "local_execution_enabled": local_enabled,
-            "effective_execution_enabled": docker_enabled or local_enabled,
+            "effective_execution_enabled": execution_enabled or local_enabled,
             "docker_available": cls._docker_available,
-            "reason": cls._docker_reason,
+            "judge0_configured": judge0_configured,
+            "reason": reason,
             "limits": {
-                "timeout_seconds": settings.SANDBOX_TIMEOUT_SECONDS,
-                "memory_limit": settings.SANDBOX_MEMORY_LIMIT,
-                "cpu_limit": settings.SANDBOX_CPU_LIMIT,
-                "network": "disabled (--network none)",
+                "timeout_seconds": int(settings.JUDGE0_WALL_TIME_LIMIT if judge0_active else settings.SANDBOX_TIMEOUT_SECONDS),
+                "memory_limit": f"{settings.JUDGE0_MEMORY_LIMIT_KB // 1000}m" if judge0_active else settings.SANDBOX_MEMORY_LIMIT,
+                "cpu_limit": str(settings.JUDGE0_CPU_TIME_LIMIT) if judge0_active else settings.SANDBOX_CPU_LIMIT,
+                "network": "disabled",
             },
         }
 

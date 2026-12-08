@@ -13,6 +13,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.config import settings
+from app.services.judge0_service import Judge0Service
 from app.services.language_service import LanguageService, resolve_executable
 from app.services.project_service import safe_resolve_within
 from app.services.sandbox_service import SandboxService
@@ -244,10 +245,15 @@ class ExecutionEngine:
     def get_capability(cls) -> Dict[str, Any]:
         docker_status = SandboxService.get_status()
         local_allowed = (not settings.IS_PRODUCTION) and settings.ENABLE_LOCAL_EXECUTION
-        if docker_status["execution_enabled"]:
+        judge0_ready = Judge0Service.is_configured()
+        if docker_status["docker_available"] and settings.SANDBOX_MODE == "docker":
             mode = "docker_sandbox"
             enabled = True
             reason = docker_status["reason"]
+        elif judge0_ready and (settings.IS_PRODUCTION or settings.SANDBOX_MODE == "judge0"):
+            mode = "judge0_sandbox"
+            enabled = True
+            reason = "Isolated cloud execution active via Judge0 CE sandbox."
         elif local_allowed:
             mode = "local_trusted"
             enabled = True
@@ -259,7 +265,7 @@ class ExecutionEngine:
             mode = "disabled"
             enabled = False
             reason = (
-                "Code execution is disabled in public production without an isolated Docker daemon. "
+                "Code execution is disabled in public production without an isolated Docker daemon or Judge0 sandbox. "
                 "Static syntax validation remains active."
             )
 
@@ -269,9 +275,10 @@ class ExecutionEngine:
             "is_production": settings.IS_PRODUCTION,
             "local_execution_enabled": local_allowed,
             "docker_available": docker_status["docker_available"],
+            "judge0_configured": judge0_ready,
             "reason": reason,
             "limits": {
-                "timeout_seconds": settings.SANDBOX_TIMEOUT_SECONDS,
+                "timeout_seconds": int(settings.JUDGE0_WALL_TIME_LIMIT if mode == "judge0_sandbox" else settings.SANDBOX_TIMEOUT_SECONDS),
                 "max_output_chars": settings.EXECUTION_MAX_OUTPUT_CHARS,
             },
         }
@@ -306,6 +313,7 @@ class ExecutionEngine:
         language: Optional[str] = None,
         npm_script: Optional[str] = None,
         build_only: bool = False,
+        stdin: str = "",
         timeout_seconds: Optional[int] = None,
     ) -> Dict[str, Any]:
         capability = cls.get_capability()
@@ -334,6 +342,61 @@ class ExecutionEngine:
                 "problems": [],
                 "capability": capability,
             }
+
+        # Handle Judge0 isolated cloud sandbox execution
+        if capability["mode"] == "judge0_sandbox" and not npm_script:
+            if not file_path:
+                return cls._fail_result(
+                    run_id, capability, logs, "unknown", "judge0", build_only, started_at,
+                    "No target file specified for execution.",
+                )
+            abs_file = safe_resolve_within(project_dir, file_path)
+            if not os.path.isfile(abs_file):
+                return cls._fail_result(
+                    run_id, capability, logs, language or "unknown", "judge0", build_only, started_at,
+                    f"File not found: {file_path}",
+                )
+            with open(abs_file, "r", encoding="utf-8", errors="replace") as f:
+                src = f.read()
+
+            lang_meta = (
+                LanguageService.inspect_by_language_id(language) if language else None
+            ) or LanguageService.inspect_file_language(file_path, content=src)
+            if lang_meta["id"] in ("html", "css"):
+                entry = LanguageService.find_html_entry(project_dir, active_file=file_path)
+                duration_ms = int((time.time() - started_at) * 1000)
+                return {
+                    "run_id": run_id,
+                    "status": "PREVIEW_READY",
+                    "execution_state": "preview_ready",
+                    "execution_mode": "html_preview",
+                    "language": lang_meta["language"],
+                    "compiler_used": "browser-preview",
+                    "build_only": False,
+                    "html_entry": entry,
+                    "exit_code": 0,
+                    "stdout": f"HTML live preview ready for {entry or file_path}.",
+                    "stderr": "",
+                    "duration_ms": duration_ms,
+                    "execution_time_seconds": round(duration_ms / 1000, 3),
+                    "compiler_logs": logs,
+                    "problems": [],
+                    "capability": capability,
+                }
+            try:
+                j_res = Judge0Service.execute_sync(
+                    source_code=src,
+                    language=language or lang_meta["id"],
+                    file_path=file_path,
+                    stdin=stdin or "",
+                    build_only=build_only,
+                )
+                j_res["capability"] = capability
+                return j_res
+            except ValueError as exc:
+                return cls._fail_result(run_id, capability, logs, lang_meta["language"], "judge0", build_only, started_at, str(exc))
+            except Exception as exc:
+                return cls._fail_result(run_id, capability, logs, lang_meta["language"], "judge0", build_only, started_at, f"Judge0 execution failed: {exc}")
 
         # Handle Docker sandbox path if Docker is online and no npm_script/build_only special local flow
         if capability["mode"] == "docker_sandbox" and not npm_script and not build_only:

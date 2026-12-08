@@ -79,6 +79,9 @@ interface IdeBottomPanelProps {
   onRunNpmScript?: (scriptName: string) => void;
   onExplainError?: () => void;
   onFixWithAi?: () => void;
+  stdinValue?: string;
+  onStdinChange?: (value: string) => void;
+  executionMode?: string;
 }
 
 export default function IdeBottomPanel({
@@ -105,6 +108,9 @@ export default function IdeBottomPanel({
   onRunNpmScript,
   onExplainError,
   onFixWithAi,
+  stdinValue = "",
+  onStdinChange,
+  executionMode,
 }: IdeBottomPanelProps) {
   const [termInput, setTermInput] = useState("");
   const [termCwd, setTermCwd] = useState(".");
@@ -237,7 +243,7 @@ export default function IdeBottomPanel({
   ];
 
   return (
-    <div className="h-56 shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col min-h-0">
+    <div className="h-64 shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col min-h-0">
       {/* Header Tabs + Action Controls */}
       <div className="h-9 px-3 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
         <div className="flex items-center gap-4 h-full text-[11px] tracking-wide">
@@ -295,10 +301,40 @@ export default function IdeBottomPanel({
       <div className="flex-1 overflow-y-auto p-3 text-xs min-h-0">
         {activeTab === "output" && (
           <div className="space-y-2.5 font-mono">
+            {onStdinChange && (
+              <div className="rounded border border-[var(--border-subtle)] bg-[#0b0e14] p-2">
+                <div className="flex items-center justify-between mb-1">
+                  <label htmlFor="orion-program-stdin" className="text-[10px] font-sans font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                    Program Input (stdin)
+                  </label>
+                  <div className="flex items-center gap-2 text-[10px] font-sans text-[var(--text-muted)]">
+                    <span>Passed to input(), scanf(), cin, Scanner</span>
+                    {stdinValue && (
+                      <button
+                        type="button"
+                        onClick={() => onStdinChange("")}
+                        className="text-blue-400 hover:underline"
+                      >
+                        Clear stdin
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <textarea
+                  id="orion-program-stdin"
+                  rows={2}
+                  value={stdinValue}
+                  onChange={(e) => onStdinChange(e.target.value)}
+                  placeholder="Enter stdin values here before clicking Run (one line per prompt)..."
+                  className="w-full bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-subtle)] rounded px-2 py-1 text-xs font-mono outline-none focus:border-blue-500/60 resize-y"
+                />
+              </div>
+            )}
+
             {isRunning && (
-              <div className="flex items-center gap-2 text-blue-400 text-xs">
+              <div className="flex items-center gap-2 text-blue-400 text-xs bg-blue-500/10 border border-blue-500/25 px-2.5 py-1.5 rounded">
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                <span>Compiling / executing process...</span>
+                <span>Running in isolated sandbox...</span>
               </div>
             )}
 
@@ -316,25 +352,43 @@ export default function IdeBottomPanel({
 
             {execResult ? (
               <div className="space-y-2">
-                <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-secondary)] bg-[var(--bg-elevated)] px-2.5 py-1.5 rounded border border-[var(--border-subtle)]">
-                  <span
-                    className={`font-semibold ${
-                      execResult.status === "SUCCESS" || execResult.status === "PREVIEW_READY"
-                        ? "text-emerald-400"
-                        : execResult.status === "DISABLED" || execResult.status === "MISSING_TOOLCHAIN"
-                        ? "text-amber-400"
-                        : "text-rose-400"
-                    }`}
-                  >
-                    {execResult.status}
-                  </span>
-                  {execResult.compiler_used && <span>Tool: {execResult.compiler_used}</span>}
-                  {execResult.execution_mode && <span>Mode: {execResult.execution_mode}</span>}
-                  {execResult.exit_code !== null && execResult.exit_code !== undefined && (
-                    <span>Exit: {execResult.exit_code}</span>
-                  )}
-                  <span>Time: {execResult.duration_ms ?? Math.round((execResult.execution_time_seconds || 0) * 1000)} ms</span>
-                </div>
+                {(() => {
+                  const statusLabelMap: Record<string, string> = {
+                    SUCCESS: "Successful",
+                    PREVIEW_READY: "Preview Ready",
+                    COMPILATION_ERROR: "Compilation Error",
+                    RUNTIME_ERROR: "Runtime Error",
+                    TIMEOUT: "Timeout",
+                    NETWORK_ERROR: "Network Error",
+                    RUNNING: "Running",
+                    QUEUED: "Queued",
+                    DISABLED: "Execution Disabled",
+                    MISSING_TOOLCHAIN: "Missing Toolchain",
+                  };
+                  const statusLabel = statusLabelMap[execResult.status] || execResult.status || "Ready";
+                  const statusCls =
+                    execResult.status === "SUCCESS" || execResult.status === "PREVIEW_READY"
+                      ? "text-emerald-400"
+                      : execResult.status === "RUNNING" || execResult.status === "QUEUED"
+                      ? "text-blue-400"
+                      : execResult.status === "DISABLED" || execResult.status === "MISSING_TOOLCHAIN" || execResult.status === "TIMEOUT"
+                      ? "text-amber-400"
+                      : "text-rose-400";
+                  const memKb = typeof execResult.memory_kb === "number" ? execResult.memory_kb : null;
+                  const memLabel = memKb !== null ? (memKb >= 1024 ? `${(memKb / 1024).toFixed(2)} MB (${memKb} KB)` : `${memKb} KB`) : null;
+                  return (
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-secondary)] bg-[var(--bg-elevated)] px-2.5 py-1.5 rounded border border-[var(--border-subtle)]">
+                      <span className={`font-semibold ${statusCls}`}>{statusLabel}</span>
+                      {execResult.compiler_used && <span>Compiler: {execResult.compiler_used}</span>}
+                      {execResult.execution_mode && <span>Mode: {execResult.execution_mode}</span>}
+                      {execResult.exit_code !== null && execResult.exit_code !== undefined && (
+                        <span>Exit: {execResult.exit_code}</span>
+                      )}
+                      <span>Time: {execResult.duration_ms ?? Math.round((execResult.execution_time_seconds || 0) * 1000)} ms</span>
+                      {memLabel && <span>Memory: {memLabel}</span>}
+                    </div>
+                  );
+                })()}
 
                 {execResult.stdout && (
                   <div>
@@ -348,7 +402,9 @@ export default function IdeBottomPanel({
                 {execResult.stderr && (
                   <div>
                     <div className="flex items-center justify-between mb-1">
-                      <span className="text-[10px] text-rose-400 uppercase">STDERR</span>
+                      <span className="text-[10px] text-rose-400 uppercase">
+                        {execResult.status === "COMPILATION_ERROR" ? "COMPILATION ERROR" : "STDERR"}
+                      </span>
                       <div className="flex items-center gap-1.5 font-sans">
                         {onExplainError && (
                           <button
@@ -385,8 +441,13 @@ export default function IdeBottomPanel({
             ) : (
               !isRunning &&
               !staticResult && (
-                <div className="text-[var(--text-muted)] font-sans">
-                  Click <strong>Run</strong> to compile/execute the active file or preview HTML projects.
+                <div className="text-[var(--text-muted)] font-sans flex items-center gap-2">
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[10px] font-mono text-emerald-400">
+                    Ready
+                  </span>
+                  <span>
+                    Click <strong>Run</strong> to compile/execute the active file or preview HTML/CSS projects.
+                  </span>
                 </div>
               )
             )}
@@ -415,7 +476,15 @@ export default function IdeBottomPanel({
 
               {termEntries.length === 0 && !liveSession ? (
                 <div className="text-[var(--text-muted)] py-2">
-                  Interactive program terminal ({termCwd}). Click <strong>Run</strong> on Python, Java, JS, Go, C, C++, Rust, or PHP files to interact via live <code>stdin</code>, or type commands like <code>ls</code>, <code>pwd</code>, <code>python --version</code>, or <code>clear</code>.
+                  {executionMode === "judge0_sandbox" ? (
+                    <>
+                      Cloud Sandbox Terminal ({termCwd}). Arbitrary host OS shell commands are disabled for security. Use the <strong>Program Input (stdin)</strong> box inside the <strong>OUTPUT</strong> tab and click <strong>Run</strong> to execute Python, C, C++, Java, and Node.js programs inside isolated Judge0 containers.
+                    </>
+                  ) : (
+                    <>
+                      Interactive program terminal ({termCwd}). Click <strong>Run</strong> on Python, Java, JS, Go, C, C++, Rust, or PHP files to interact via live <code>stdin</code>, or type commands like <code>ls</code>, <code>pwd</code>, <code>python --version</code>, or <code>clear</code>.
+                    </>
+                  )}
                 </div>
               ) : (
                 termEntries.map((item) => (
@@ -629,7 +698,7 @@ export default function IdeBottomPanel({
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
                 <Bug className="w-3.5 h-3.5 text-amber-400" />
-                <span>Debug Console &amp; AI Root-Cause Analyzer</span>
+                <span>Debug Console &amp; AI Root-Cause Analyzer (Static + Error Analysis)</span>
               </div>
               <button
                 type="button"

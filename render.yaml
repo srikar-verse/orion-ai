@@ -39,4 +39,8 @@ services:
       - key: ALLOW_DEV_BILLING
         value: "false"
       - key: SANDBOX_MODE
-        value: docker
+        value: judge0
+      - key: JUDGE0_API_URL
+        value: https://ce.judge0.com
+      - key: JUDGE0_API_KEY
+        sync: false

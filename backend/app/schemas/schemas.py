@@ -336,7 +336,21 @@ class ExecuteRequest(BaseModel):
     language: Optional[str] = None
     npm_script: Optional[str] = None
     build_only: bool = False
+    stdin: Optional[str] = ""
     timeout_seconds: Optional[int] = 15
+
+
+class CodeExecuteRequest(BaseModel):
+    source_code: Optional[str] = None
+    language: Optional[str] = None
+    language_id: Optional[int] = None
+    stdin: str = ""
+    project_id: Optional[int] = None
+    file_path: Optional[str] = None
+    build_only: bool = False
+    cpu_time_limit: Optional[float] = None
+    wall_time_limit: Optional[float] = None
+    memory_limit: Optional[int] = None
 
 
 class StopExecutionRequest(BaseModel):

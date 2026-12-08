@@ -156,8 +156,18 @@ class Settings:
     SANDBOX_CPU_LIMIT: str = os.getenv("SANDBOX_CPU_LIMIT", "0.5")
     ENABLE_LOCAL_EXECUTION: bool = _bool_env("ENABLE_LOCAL_EXECUTION", default=(not IS_PRODUCTION))
     EXECUTION_MAX_OUTPUT_CHARS: int = int(os.getenv("EXECUTION_MAX_OUTPUT_CHARS", "32768"))
+    JUDGE0_API_URL: str = os.getenv("JUDGE0_API_URL", "https://ce.judge0.com").strip().rstrip("/")
+    JUDGE0_API_KEY: str = os.getenv("JUDGE0_API_KEY", "").strip()
+    JUDGE0_API_HOST: str = os.getenv("JUDGE0_API_HOST", "").strip()
+    JUDGE0_TIMEOUT_SECONDS: float = min(max(float(os.getenv("JUDGE0_TIMEOUT_SECONDS", "15.0")), 3.0), 30.0)
+    JUDGE0_CPU_TIME_LIMIT: float = min(max(float(os.getenv("JUDGE0_CPU_TIME_LIMIT", "5.0")), 1.0), 10.0)
+    JUDGE0_WALL_TIME_LIMIT: float = min(max(float(os.getenv("JUDGE0_WALL_TIME_LIMIT", "10.0")), 2.0), 15.0)
+    JUDGE0_MEMORY_LIMIT_KB: int = min(max(int(os.getenv("JUDGE0_MEMORY_LIMIT_KB", "128000")), 32768), 512000)
+    JUDGE0_MAX_SOURCE_BYTES: int = min(max(int(os.getenv("JUDGE0_MAX_SOURCE_BYTES", "65536")), 1024), 262144)
+    JUDGE0_MAX_STDIN_BYTES: int = min(max(int(os.getenv("JUDGE0_MAX_STDIN_BYTES", "32768")), 512), 131072)
     RATE_LIMIT_ENABLED: bool = _bool_env("RATE_LIMIT_ENABLED", default=True)
     AUTH_RATE_LIMIT_PER_MIN: int = int(os.getenv("AUTH_RATE_LIMIT_PER_MIN", "30"))
+    CODE_EXEC_RATE_LIMIT_PER_MIN: int = int(os.getenv("CODE_EXEC_RATE_LIMIT_PER_MIN", "30"))
     API_RATE_LIMIT_PER_MIN: int = int(os.getenv("API_RATE_LIMIT_PER_MIN", "180"))
 
     @classmethod

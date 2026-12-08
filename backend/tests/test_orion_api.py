@@ -796,3 +796,161 @@ def test_ip_rate_limit_middleware(client: TestClient, monkeypatch):
     finally:
         with main_mod._RATE_LOCK:
             main_mod._RATE_BUCKETS.clear()
+
+
+def test_judge0_real_execution_suite_tests_1_to_9(client: TestClient):
+    import time
+
+    # Unauthenticated access rejected cleanly
+    assert client.post("/api/code/execute", json={"source_code": "print(1)", "language": "python"}).status_code == 401
+
+    headers, _ = _register_and_auth(client, "judge0_tester@example.com", "Judge0Tester")
+
+    # Language catalog check
+    langs_res = client.get("/api/code/languages", headers=headers)
+    assert langs_res.status_code == 200
+    langs = langs_res.json()
+    assert langs["configured"] is True
+    for req_lang in ("python", "c", "cpp", "java", "javascript"):
+        assert req_lang in langs["languages"]
+
+    # Validation limits: empty & oversized rejected cleanly
+    assert client.post("/api/code/execute", headers=headers, json={"source_code": "   ", "language": "python"}).status_code == 400
+    assert client.post("/api/code/execute", headers=headers, json={"source_code": "x = 1\n" * 15000, "language": "python"}).status_code == 400
+
+    # TEST 1 - PYTHON
+    t1 = client.post(
+        "/api/code/execute",
+        headers=headers,
+        json={"source_code": 'print("Hello Orion")\n', "language": "python"},
+    )
+    assert t1.status_code == 200
+    d1 = t1.json()
+    assert d1["status"] == "SUCCESS" and "Hello Orion" in d1["stdout"]
+    assert d1["execution_mode"] == "judge0_sandbox"
+
+    # TEST 2 - PYTHON INPUT (stdin)
+    t2 = client.post(
+        "/api/code/execute",
+        headers=headers,
+        json={
+            "source_code": 'name = input("Enter your name: ")\nprint("Welcome", name)\n',
+            "language": "python",
+            "stdin": "Srikar\n",
+        },
+    )
+    assert t2.status_code == 200
+    d2 = t2.json()
+    assert d2["status"] == "SUCCESS" and "Welcome Srikar" in d2["stdout"]
+
+    # TEST 3 - C
+    t3 = client.post(
+        "/api/code/execute",
+        headers=headers,
+        json={
+            "source_code": '#include <stdio.h>\nint main() {\n    printf("Hello Orion C");\n    return 0;\n}\n',
+            "language": "c",
+            "file_path": "main.c",
+        },
+    )
+    assert t3.status_code == 200
+    d3 = t3.json()
+    assert d3["status"] == "SUCCESS" and "Hello Orion C" in d3["stdout"]
+    assert d3["memory_kb"] is not None
+
+    # TEST 4 - C++
+    t4 = client.post(
+        "/api/code/execute",
+        headers=headers,
+        json={
+            "source_code": '#include <iostream>\nusing namespace std;\nint main() {\n    cout << "Hello Orion C++";\n    return 0;\n}\n',
+            "language": "cpp",
+            "file_path": "main.cpp",
+        },
+    )
+    assert t4.status_code == 200
+    d4 = t4.json()
+    assert d4["status"] == "SUCCESS" and "Hello Orion C++" in d4["stdout"]
+
+    # TEST 5 - JAVA
+    t5 = client.post(
+        "/api/code/execute",
+        headers=headers,
+        json={
+            "source_code": 'public class Main {\n    public static void main(String[] args) {\n        System.out.println("Hello Orion Java");\n    }\n}\n',
+            "language": "java",
+            "file_path": "Main.java",
+        },
+    )
+    assert t5.status_code == 200
+    d5 = t5.json()
+    assert d5["status"] == "SUCCESS" and "Hello Orion Java" in d5["stdout"]
+
+    # JAVASCRIPT (Node.js) + Async submit/status polling verification
+    sub = client.post(
+        "/api/code/submit",
+        headers=headers,
+        json={"source_code": 'console.log("Hello Orion JS");\n', "language": "javascript"},
+    )
+    assert sub.status_code == 200
+    sub_id = sub.json()["submission_id"]
+    poll_data = None
+    for _ in range(25):
+        st = client.get(f"/api/code/status/{sub_id}?language=javascript", headers=headers)
+        assert st.status_code == 200
+        poll_data = st.json()
+        if poll_data["status"] not in ("QUEUED", "RUNNING"):
+            break
+        time.sleep(0.4)
+    assert poll_data and poll_data["status"] == "SUCCESS" and "Hello Orion JS" in poll_data["stdout"]
+
+    # TEST 6 - INVALID SYNTAX (Compilation Error on C + build_only check)
+    t6 = client.post(
+        "/api/code/execute",
+        headers=headers,
+        json={
+            "source_code": '#include <stdio.h>\nint main() {\n    printf("broken"\n    return 0;\n}\n',
+            "language": "c",
+            "file_path": "broken.c",
+            "build_only": True,
+        },
+    )
+    assert t6.status_code == 200
+    d6 = t6.json()
+    assert d6["status"] == "COMPILATION_ERROR" and d6["stderr"]
+    assert len(d6["problems"]) >= 1
+
+    # TEST 7 - RUNTIME EXCEPTION
+    t7 = client.post(
+        "/api/code/execute",
+        headers=headers,
+        json={"source_code": "print(1 / 0)\n", "language": "python", "file_path": "err.py"},
+    )
+    assert t7.status_code == 200
+    d7 = t7.json()
+    assert d7["status"] == "RUNTIME_ERROR" and "ZeroDivisionError" in d7["stderr"]
+
+    # TEST 8 - INFINITE LOOP & TIMEOUT PROTECTION
+    t8 = client.post(
+        "/api/code/execute",
+        headers=headers,
+        json={
+            "source_code": "while True:\n    pass\n",
+            "language": "python",
+            "cpu_time_limit": 1.0,
+            "wall_time_limit": 2.0,
+        },
+    )
+    assert t8.status_code == 200
+    d8 = t8.json()
+    assert d8["status"] == "TIMEOUT"
+
+    # TEST 9 - HTML/CSS/JS PREVIEW stays independent of Judge0 compiler
+    t9 = client.post(
+        "/api/code/execute",
+        headers=headers,
+        json={"source_code": "<h1>Hello Preview</h1>", "language": "html", "file_path": "index.html"},
+    )
+    assert t9.status_code == 200
+    assert t9.json()["status"] == "PREVIEW_READY"
+    assert t9.json()["execution_mode"] == "html_preview"

@@ -133,7 +133,19 @@ function CodingIdeInner() {
   const [code, setCode] = useState<string>("");
   const [savedCode, setSavedCode] = useState<string>("");
   const [codeState, setCodeState] = useState<
-    "saved" | "unsaved" | "generated" | "static_valid" | "executed_ok" | "executed_fail" | "preview_live" | "disabled"
+    | "saved"
+    | "unsaved"
+    | "generated"
+    | "static_valid"
+    | "running"
+    | "executed_ok"
+    | "executed_fail"
+    | "compilation_error"
+    | "runtime_error"
+    | "timeout"
+    | "network_error"
+    | "preview_live"
+    | "disabled"
   >("saved");
   const [isSaving, setIsSaving] = useState(false);
 
@@ -162,6 +174,7 @@ function CodingIdeInner() {
   const [liveSession, setLiveSession] = useState<LiveExecSessionState | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [isRunning, setIsRunning] = useState(false);
+  const [programStdin, setProgramStdin] = useState<string>("");
   const [problems, setProblems] = useState<EditorProblem[]>([]);
   const [compilerLogs, setCompilerLogs] = useState<CompilerLogItem[]>([]);
   const [debugConsoleLines, setDebugConsoleLines] = useState<string[]>([]);
@@ -452,8 +465,73 @@ function CodingIdeInner() {
     setStaticResult(null);
     setProblems([]);
 
+    const capMode = runConfig?.capability?.mode;
+    const useJudge0Endpoint =
+      !npmScriptOverride &&
+      effectiveSpec.id !== "sql" &&
+      (capMode === "judge0_sandbox" ||
+        (runConfig?.capability?.judge0_configured && capMode !== "local_trusted" && capMode !== "docker_sandbox"));
+
+    if (useJudge0Endpoint) {
+      setBottomTab("output");
+      setCodeState("running");
+      setExecResult(null);
+      try {
+        const res = await api.post("/api/code/execute", {
+          source_code: code,
+          language: effectiveSpec.id,
+          stdin: programStdin,
+          project_id: projectId,
+          file_path: activeFilePath,
+          build_only: buildOnly,
+        });
+
+        setActiveRunId(res.submission_id || res.run_id || null);
+        setExecResult(res);
+        if (Array.isArray(res.compiler_logs)) {
+          setCompilerLogs((prev) => [...prev.slice(-40), ...res.compiler_logs]);
+        }
+        if (Array.isArray(res.problems)) {
+          setProblems(res.problems);
+        }
+
+        if (res.status === "PREVIEW_READY") {
+          await openHtmlPreview(res.html_entry || activeFilePath);
+        } else if (res.status === "SUCCESS") {
+          setCodeState("executed_ok");
+        } else if (res.status === "COMPILATION_ERROR") {
+          setCodeState("compilation_error");
+        } else if (res.status === "TIMEOUT") {
+          setCodeState("timeout");
+        } else if (res.status === "DISABLED") {
+          setCodeState("disabled");
+        } else {
+          setCodeState("runtime_error");
+        }
+      } catch (err: any) {
+        const msg = err?.message || "Failed to reach code execution service.";
+        setExecResult({
+          status: "NETWORK_ERROR",
+          execution_mode: "judge0_sandbox",
+          compiler_used: effectiveSpec.label,
+          stdout: "",
+          stderr: msg,
+          duration_ms: 0,
+          problems: [],
+        });
+        setCodeState("network_error");
+        toast.error(msg);
+      } finally {
+        setIsRunning(false);
+        setActiveRunId(null);
+        loadRunConfig(projectId, activeFilePath);
+      }
+      return;
+    }
+
     if (buildOnly || effectiveSpec.id === "sql") {
       setBottomTab("output");
+      setCodeState("running");
       try {
         const endpoint = buildOnly ? "/api/workspace/build" : "/api/workspace/run";
         const res = await api.post(endpoint, {
@@ -462,6 +540,7 @@ function CodingIdeInner() {
           language: npmScriptOverride ? undefined : effectiveSpec.id,
           npm_script: npmScriptOverride || undefined,
           build_only: buildOnly,
+          stdin: programStdin,
           timeout_seconds: 30,
         });
 
@@ -999,12 +1078,17 @@ function CodingIdeInner() {
     });
 
   const codeStateBadge: Record<string, { label: string; cls: string }> = {
-    saved: { label: "Saved", cls: "bg-emerald-500/10 text-emerald-400 border-emerald-500/25" },
+    saved: { label: "Ready", cls: "bg-emerald-500/10 text-emerald-400 border-emerald-500/25" },
     unsaved: { label: "Unsaved", cls: "bg-amber-500/10 text-amber-400 border-amber-500/25" },
     generated: { label: "AI Draft", cls: "bg-blue-500/10 text-blue-400 border-blue-500/25" },
     static_valid: { label: "Valid", cls: "bg-emerald-500/10 text-emerald-400 border-emerald-500/25" },
-    executed_ok: { label: "Run OK", cls: "bg-emerald-500/10 text-emerald-400 border-emerald-500/25" },
-    executed_fail: { label: "Run Failed", cls: "bg-rose-500/10 text-rose-400 border-rose-500/25" },
+    running: { label: "Running", cls: "bg-blue-500/10 text-blue-400 border-blue-500/25" },
+    executed_ok: { label: "Successful", cls: "bg-emerald-500/10 text-emerald-400 border-emerald-500/25" },
+    executed_fail: { label: "Runtime Error", cls: "bg-rose-500/10 text-rose-400 border-rose-500/25" },
+    compilation_error: { label: "Compilation Error", cls: "bg-rose-500/10 text-rose-400 border-rose-500/25" },
+    runtime_error: { label: "Runtime Error", cls: "bg-rose-500/10 text-rose-400 border-rose-500/25" },
+    timeout: { label: "Timeout", cls: "bg-amber-500/10 text-amber-400 border-amber-500/25" },
+    network_error: { label: "Network Error", cls: "bg-rose-500/10 text-rose-400 border-rose-500/25" },
     preview_live: { label: "Preview Live", cls: "bg-emerald-500/10 text-emerald-400 border-emerald-500/25" },
     disabled: { label: "Execution Disabled", cls: "bg-amber-500/10 text-amber-400 border-amber-500/25" },
   };
@@ -1469,6 +1553,9 @@ function CodingIdeInner() {
             onRunNpmScript={(sc) => handleBuildOrRun(false, sc)}
             onExplainError={() => triggerAiErrorAction(false)}
             onFixWithAi={() => triggerAiErrorAction(true)}
+            stdinValue={programStdin}
+            onStdinChange={setProgramStdin}
+            executionMode={runConfig?.capability?.mode}
           />
         </div>
 

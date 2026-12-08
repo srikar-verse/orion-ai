@@ -479,6 +479,7 @@ def build_workspace_target(
             language=payload.language,
             npm_script=payload.npm_script,
             build_only=True,
+            stdin=payload.stdin or "",
             timeout_seconds=payload.timeout_seconds,
         )
     except LookupError as exc:
@@ -505,6 +506,7 @@ def run_workspace_target(
             language=payload.language,
             npm_script=payload.npm_script,
             build_only=payload.build_only,
+            stdin=payload.stdin or "",
             timeout_seconds=payload.timeout_seconds,
         )
     except LookupError as exc:

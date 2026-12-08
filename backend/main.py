@@ -33,6 +33,7 @@ from app.api import (
     workspace_control,
     context,
     projects,
+    code_exec,
 )
 
 logger = logging.getLogger("orion.main")
@@ -77,8 +78,16 @@ async def ip_rate_limit_middleware(request: Request, call_next):
         request.client.host if request.client else "unknown"
     )
     is_auth = path.startswith("/api/auth/")
-    bucket_key = f"{'auth' if is_auth else 'api'}:{client_ip}"
-    limit = cfg.AUTH_RATE_LIMIT_PER_MIN if is_auth else cfg.API_RATE_LIMIT_PER_MIN
+    is_code_exec = path.startswith("/api/code/")
+    if is_auth:
+        bucket_key = f"auth:{client_ip}"
+        limit = cfg.AUTH_RATE_LIMIT_PER_MIN
+    elif is_code_exec:
+        bucket_key = f"code:{client_ip}"
+        limit = cfg.CODE_EXEC_RATE_LIMIT_PER_MIN
+    else:
+        bucket_key = f"api:{client_ip}"
+        limit = cfg.API_RATE_LIMIT_PER_MIN
     now = time.monotonic()
 
     if limit > 0:
@@ -138,6 +147,7 @@ app.include_router(agents.router)
 app.include_router(workspace_control.router)
 app.include_router(context.router)
 app.include_router(projects.router)
+app.include_router(code_exec.router)
 
 
 @app.get("/")
@@ -166,8 +176,9 @@ def health_check():
         "ai_providers": ai_status,
         "sandbox": {
             "mode": sandbox_status["sandbox_mode"],
-            "execution_enabled": sandbox_status["execution_enabled"],
+            "execution_enabled": sandbox_status["effective_execution_enabled"],
             "docker_available": sandbox_status["docker_available"],
+            "judge0_configured": sandbox_status.get("judge0_configured", False),
         },
         "billing": {"stripe_configured": settings.is_stripe_configured()},
     }

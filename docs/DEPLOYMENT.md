@@ -36,8 +36,10 @@ Orion AI separates its Next.js frontend (Netlify) from its Python FastAPI backen
 | `STRIPE_WEBHOOK_SECRET` | Optional | Stripe webhook signing secret (`whsec_...`) |
 | `STRIPE_PRICE_ID` | Optional | Stripe recurring price ID (`price_...`) |
 | `ALLOW_DEV_BILLING` | Yes | Must be `false` in production |
-| `RATE_LIMIT_ENABLED` | Optional | Default `true` (`AUTH_RATE_LIMIT_PER_MIN=30`, `API_RATE_LIMIT_PER_MIN=180`) |
-| `SANDBOX_MODE` | Optional | `docker` (disabled safely if Docker daemon is unavailable on host) |
+| `RATE_LIMIT_ENABLED` | Optional | Default `true` (`AUTH_RATE_LIMIT_PER_MIN=30`, `CODE_EXEC_RATE_LIMIT_PER_MIN=30`, `API_RATE_LIMIT_PER_MIN=180`) |
+| `SANDBOX_MODE` | Optional | `docker` (uses Docker locally if installed; falls back cleanly to isolated `judge0` in cloud production) |
+| `JUDGE0_API_URL` | Optional | Isolated Judge0 CE execution API base URL (default `https://ce.judge0.com`) |
+| `JUDGE0_API_KEY` | Optional | Optional auth token / RapidAPI key if using a private or RapidAPI Judge0 instance |
 
 ---
 
