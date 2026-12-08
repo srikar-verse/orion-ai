@@ -137,7 +137,7 @@ class AIService:
             from google.genai import types
 
             timeout_ms = int(min(max((timeout_seconds or settings.AI_REQUEST_TIMEOUT_SECONDS) * 1000, 3000), 60000))
-            return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms))
+            return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms, api_version="v1beta"))
         except Exception as exc:
             logger.warning("Failed to initialize Gemini client: %s", exc)
             return None

@@ -28,7 +28,7 @@ export default function OrionAssistant() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, streamingContent]);
 
-  if (!isAuthenticated || !user || pathname?.startsWith("/auth") || pathname === "/dashboard/chat") {
+  if (!isAuthenticated || !user || pathname?.startsWith("/auth") || pathname === "/dashboard/chat" || pathname === "/dashboard/coding") {
     return null;
   }
 
